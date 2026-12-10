@@ -42,6 +42,8 @@ Navigate to the folder and run:
 2. Under **Permissions**, check the box that says **Is executable**.
 3. Double-click the file in your file manager to run it instantly in the background.
 
+*The script always looks for the source PDF in **its own folder**, regardless of the directory you launch it from, so double-clicking, `python3 /path/to/PyDFAL.py`, and running from inside the folder all behave the same.*
+
 ## 📂 Output
 
 If your source file is named `MyFile.pdf`, the script will leave your original file untouched and generate two new files in the same directory:
