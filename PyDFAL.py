@@ -224,6 +224,10 @@ def shrink_and_shimmy(input_pdf, output_pdf):
         error_exit(f"Failed during shrink and shimmy:\n{e}")
 
 def main():
+    # Always work in the script's own folder so double-click launches (where the
+    # working directory is often the home folder) find the PDF placed next to the script.
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
     pdf_files = [f for f in os.listdir('.') if f.endswith('.pdf') and 'Online' not in f and 'OnDemand' not in f]
 
     if not pdf_files:
