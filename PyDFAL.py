@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import atexit
 import concurrent.futures
 import io
 import math
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zlib
 
 # --- SETTINGS ---
@@ -40,20 +42,22 @@ WARN_ON_RGB_IN_PRINT = True     # Preflight informational note if RGB images are
 # Set to (top, bottom, outside, inside), e.g. (0.125, 0.125, 0.25, 0.0), or None to preserve source boxes.
 ONDEMAND_TRIM_INSET_IN = None
 
-# Pass 4: Cover Image Export (Page 1) — tuned for matched minimal-loss visual quality
-COVER_DPI = 200                 # 200 DPI = 1700x2200 on 8.5x11 (set 300 for 2550x3300)
+# Pass 4: Cover Image Export (Page 1) — tuned per format for smallest visually lossless files
+COVER_DPI = 150                 # 150 DPI = 1275x1650 on 8.5x11 (use 120 for 1020x1320, 200 for 1700x2200)
 COVER_USE_TRIMBOX = False       # Set True to crop cover to PDF TrimBox (removes print bleed)
-COVER_JPEG_QUALITY = 92         # MozJPEG 4:4:4
-COVER_WEBP_QUALITY = 90         # WebP (method=6)
-COVER_AVIF_QUALITY = 82         # AVIF 4:4:4 (perceptually matched to WebP q=90 / MozJPEG q=92)
-COVER_AVIF_SPEED = 4            # 0=slowest/smallest, 10=fastest; 4 is the sweet spot for single covers
+COVER_JPEG_QUALITY = 84         # MozJPEG perceptual sweet spot
+COVER_JPEG_SUBSAMPLING = "4:2:0"  # Switch to "4:4:4" only if tiny colored cover text shows fringing
+COVER_WEBP_QUALITY = 82         # WebP perceptual sweet spot (method=6)
+COVER_AVIF_QUALITY = 65         # AVIF perceptual sweet spot (matches MozJPEG q=84 / WebP q=82)
+COVER_AVIF_SUBSAMPLING = "4:2:0"
+COVER_AVIF_SPEED = 4            # 0=slowest/smallest, 10=fastest; 4 balances size and encode time
 
 MIN_IMAGE_PIXELS = 64           # Skip tiny icons/sprites smaller than this on both axes
 
 # Check third-party dependencies gracefully so GUI launches can display missing-package errors
 MISSING_DEPS = []
 try:
-    import fitz  # PyMuPDF
+    import pymupdf as fitz
     fitz.TOOLS.mupdf_display_errors(False)
 except ImportError:
     fitz = None
@@ -82,6 +86,36 @@ except ImportError:
     jpeglib = None
     np = None
     MISSING_DEPS.append("jpeglib")
+
+
+# Per-worker read-only PDF handle (opened against the local RAM/temp copy)
+_WORKER_DOC = None
+
+_PDF_TOK_RE = re.compile(
+    r"%[^\r\n]*|\(|<<|>>|<[0-9A-Fa-f\s]*>|\[|\]|/[^\s()<>[\]{}/%]+|[^\s()<>[\]{}/%]+"
+)
+_PDF_ID_RE = re.compile(r"\bID(?:\r\n|[\r\n ])")
+_PDF_EI_RE = re.compile(r"\sEI(?=[\s()<>[\]{}/%]|$)")
+_PDF_NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_PDF_HEX_NAME_RE = re.compile(r"#([0-9A-Fa-f]{2})")
+
+
+def _close_worker():
+    global _WORKER_DOC
+    if _WORKER_DOC is not None:
+        try:
+            _WORKER_DOC.close()
+        except Exception:
+            pass
+        _WORKER_DOC = None
+
+
+def _init_worker(pdf_path):
+    global _WORKER_DOC
+    fitz.TOOLS.mupdf_display_errors(False)
+    jpeglib.version.set("mozjpeg403")
+    _WORKER_DOC = fitz.open(pdf_path)
+    atexit.register(_close_worker)
 
 
 class CancelledError(Exception):
@@ -133,6 +167,21 @@ def subprocess_extra_kwargs():
     return {}
 
 
+def create_local_workspace(source_path):
+    """Pick /dev/shm (pure RAM) if it has ample headroom, otherwise local OS temp disk."""
+    src_size = os.path.getsize(source_path)
+    needed = max(src_size * 6, 512 * 1024 * 1024)
+
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        try:
+            if shutil.disk_usage("/dev/shm").free > needed:
+                return tempfile.mkdtemp(prefix="pydfal_", dir="/dev/shm"), "RAM (/dev/shm)"
+        except OSError:
+            pass
+
+    return tempfile.mkdtemp(prefix="pydfal_"), "local temp"
+
+
 def encode_mozjpeg(pil_img, quality, tmp_path, subsampling="4:2:0"):
     """Encode an RGB or L Pillow image via MozJPEG 4.0.3 (strips ICC/EXIF metadata)."""
     arr = np.ascontiguousarray(pil_img, dtype=np.uint8)
@@ -158,153 +207,186 @@ def encode_print_baseline_jpeg(pil_img, quality):
     return buf.getvalue()
 
 
-def _resize_smask_flate(smask_info, new_w, new_h):
-    """Resize and zlib-compress an unshared 8-bit grayscale SMask inside a worker process."""
-    if not smask_info:
-        return None
-    smask_xref, m_w, m_h, m_samples = smask_info
-    if (m_w, m_h) == (new_w, new_h):
-        return None
-    m_img = Image.frombytes("L", (m_w, m_h), m_samples)
-    m_img = m_img.resize((new_w, new_h), LANCZOS)
-    return (smask_xref, zlib.compress(m_img.tobytes()))
+def _unescape_pdf_name(name):
+    if "#" not in name:
+        return name
+    return _PDF_HEX_NAME_RE.sub(lambda m: chr(int(m.group(1), 16)), name)
 
 
-def _worker_encode_web_image(task):
-    """CPU-bound Pass 1 worker: Lanczos resize + MozJPEG 4.0.3 encode + optional SMask resize."""
-    (
-        xref,
-        target_mode,
-        pdf_cs,
-        orig_w,
-        orig_h,
-        samples,
-        new_w,
-        new_h,
-        was_downsampled,
-        quality,
-        orig_stream_len,
-        needs_cs_cleanup,
-        smask_info,
-        tmpdir,
-    ) = task
-
-    pil_img = Image.frombytes(target_mode, (orig_w, orig_h), samples)
-    if was_downsampled:
-        pil_img = pil_img.resize((new_w, new_h), LANCZOS)
-
-    tmp_jpg = os.path.join(tmpdir, f"web_{os.getpid()}.jpg")
-    jpeg_bytes = encode_mozjpeg(pil_img, quality, tmp_jpg, subsampling="4:2:0")
-
-    # Size guard inside worker avoids transferring unneeded bytes back over IPC
-    if not needs_cs_cleanup and len(jpeg_bytes) >= orig_stream_len:
-        return (xref, "skip", None)
-
-    smask_out = _resize_smask_flate(smask_info, new_w, new_h) if was_downsampled else None
-    return (xref, "ok", (jpeg_bytes, new_w, new_h, pdf_cs, was_downsampled, smask_out))
+def _get_form_matrix(doc, form_xref):
+    ktype, kval = doc.xref_get_key(form_xref, "Matrix")
+    if ktype == "xref":
+        m = re.match(r"(\d+)", kval)
+        if m:
+            kval = doc.xref_object(int(m.group(1)), compressed=True)
+    if kval and "[" in kval:
+        nums = [float(x) for x in _PDF_NUM_RE.findall(kval)]
+        if len(nums) == 6:
+            return fitz.Matrix(*nums)
+    return fitz.Matrix(1, 0, 0, 1, 0, 0)
 
 
-def _worker_encode_print_image(task):
-    """CPU-bound Pass 2 worker: print-safe Lanczos resize + 4:4:4 JPEG or lossless CMYK Flate."""
-    (
-        xref,
-        n_comp,
-        orig_w,
-        orig_h,
-        samples,
-        new_w,
-        new_h,
-        orig_stream_len,
-        jpeg_quality,
-        smask_info,
-    ) = task
+def _worker_scan_pages(page_indices):
+    """Zero-decode layout scanner: tracks PDF q/Q/cm/Do transforms without extracting or hashing images."""
+    doc = _WORKER_DOC
+    smask_map = {}
+    smask_parents = {}
+    max_render_in = {}
+    xref_pages = {}
+    xref_dims = {}
+    form_matrix_cache = {}
+    form_stream_cache = {}
 
-    if n_comp in (1, 3):
-        mode = "L" if n_comp == 1 else "RGB"
-        pil_img = Image.frombytes(mode, (orig_w, orig_h), samples)
-        pil_img = pil_img.resize((new_w, new_h), LANCZOS)
-        new_bytes = encode_print_baseline_jpeg(pil_img, jpeg_quality)
-        if len(new_bytes) >= orig_stream_len:
-            return (xref, "skip", None)
-        smask_out = _resize_smask_flate(smask_info, new_w, new_h)
-        return (xref, "ok", (new_bytes, "/DCTDecode", new_w, new_h, smask_out))
+    for page_idx in page_indices:
+        page = doc[page_idx]
+        pno = page_idx + 1
 
-    if n_comp == 4:
-        pil_img = Image.frombytes("CMYK", (orig_w, orig_h), samples)
-        pil_img = pil_img.resize((new_w, new_h), LANCZOS)
-        comp_bytes = zlib.compress(pil_img.tobytes())
-        if len(comp_bytes) >= orig_stream_len:
-            return (xref, "kept_cmyk", None)
-        smask_out = _resize_smask_flate(smask_info, new_w, new_h)
-        return (xref, "ok", (comp_bytes, "/FlateDecode", new_w, new_h, smask_out))
+        images_by_owner = {}
+        forms_by_owner = {}
+        name_img_sets = {}
+        name_form_sets = {}
 
-    return (xref, "skip", None)
-
-
-def _worker_encode_cover(task):
-    """CPU-bound Pass 4 worker: encode one cover format (jpg, webp, or avif)."""
-    fmt, w, h, rgb_bytes, quality, avif_speed, tmpdir = task
-    cover_img = Image.frombytes("RGB", (w, h), rgb_bytes)
-
-    if fmt == "jpg":
-        tmp_jpg = os.path.join(tmpdir, f"cover_{os.getpid()}.jpg")
-        return ("jpg", encode_mozjpeg(cover_img, quality, tmp_jpg, subsampling="4:4:4"))
-
-    buf = io.BytesIO()
-    if fmt == "webp":
-        cover_img.save(buf, format="WEBP", quality=quality, method=6)
-        return ("webp", buf.getvalue())
-
-    if fmt == "avif":
-        cover_img.save(buf, format="AVIF", quality=quality, subsampling="4:4:4", speed=avif_speed)
-        return ("avif", buf.getvalue())
-
-    raise ValueError(f"Unsupported cover format: {fmt}")
-
-
-def collect_image_usage(doc):
-    """Scan all pages to map SMasks, page numbers, and largest rendered size per unique image xref."""
-    smask_map = {}       # image_xref -> smask_xref
-    smask_parents = {}   # smask_xref -> set of parent image_xrefs
-    max_render_in = {}   # image_xref -> (max_width_inches, max_height_inches)
-    xref_pages = {}      # image_xref -> set of 1-based page numbers
-
-    for page_idx, page in enumerate(doc, start=1):
         for img in page.get_images(full=True):
-            xref, smask = img[0], img[1]
+            xref, smask, w, h, bpc, cs_name = img[0], img[1], img[2], img[3], img[4], img[5]
+            name = img[7].lstrip("/")
+            referencer = img[9] if len(img) > 9 else 0
             if xref <= 0:
                 continue
             smask_map[xref] = smask
             if smask > 0:
                 smask_parents.setdefault(smask, set()).add(xref)
-            xref_pages.setdefault(xref, set()).add(page_idx)
+            xref_dims[xref] = (w, h, bpc, cs_name)
+            if name:
+                images_by_owner.setdefault(referencer, {})[name] = xref
+                name_img_sets.setdefault(name, set()).add(xref)
 
-        for info in page.get_image_info(xrefs=True):
-            xref = info.get("xref", 0)
-            if xref <= 0:
-                continue
-            xref_pages.setdefault(xref, set()).add(page_idx)
-            t = info.get("transform")
-            if t and len(t) >= 4:
-                w_pt = math.hypot(t[0], t[1])
-                h_pt = math.hypot(t[2], t[3])
-            else:
-                bbox = info.get("bbox", (0, 0, 0, 0))
-                w_pt = abs(bbox[2] - bbox[0])
-                h_pt = abs(bbox[3] - bbox[1])
+        for xo in page.get_xobjects():
+            fxref = xo[0]
+            fname = xo[1].lstrip("/")
+            invoker = xo[2]
+            if fxref > 0 and fname:
+                forms_by_owner.setdefault(invoker, {})[fname] = fxref
+                name_form_sets.setdefault(fname, set()).add(fxref)
 
-            if w_pt <= 0 or h_pt <= 0:
-                continue
+        # Unambiguous fallbacks for inherited/shared /Resources dicts
+        fallback_images = {k: next(iter(v)) for k, v in name_img_sets.items() if len(v) == 1}
+        fallback_forms = {k: next(iter(v)) for k, v in name_form_sets.items() if len(v) == 1}
 
-            prev_w, prev_h = max_render_in.get(xref, (0.0, 0.0))
-            max_render_in[xref] = (max(prev_w, w_pt / 72.0), max(prev_h, h_pt / 72.0))
+        def walk_stream(stream_bytes, init_ctm, scope_stack, active_forms):
+            if not stream_bytes:
+                return
+            text = stream_bytes.decode("latin-1")
+            ctm = init_ctm
+            ctm_stack = []
+            operands = []
+            pos = 0
+            n = len(text)
 
-    return smask_map, smask_parents, max_render_in, xref_pages
+            while pos < n:
+                m = _PDF_TOK_RE.search(text, pos)
+                if not m:
+                    break
+                tok = m.group(0)
+                pos = m.end()
+
+                c0 = tok[0]
+                if c0 == "%":
+                    continue
+                if tok == "(":
+                    depth = 1
+                    while pos < n and depth > 0:
+                        ch = text[pos]
+                        if ch == "\\":
+                            pos += 2
+                            continue
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                        pos += 1
+                    operands.clear()
+                    continue
+                if tok == "BI":
+                    id_m = _PDF_ID_RE.search(text, pos)
+                    if id_m:
+                        ei_m = _PDF_EI_RE.search(text, id_m.end())
+                        pos = ei_m.end() if ei_m else n
+                    operands.clear()
+                    continue
+
+                if tok == "q":
+                    ctm_stack.append(ctm)
+                    operands.clear()
+                elif tok == "Q":
+                    if ctm_stack:
+                        ctm = ctm_stack.pop()
+                    operands.clear()
+                elif tok == "cm":
+                    if len(operands) >= 6:
+                        try:
+                            a, b, c, d, e, f = (float(x) for x in operands[-6:])
+                            ctm = fitz.Matrix(a, b, c, d, e, f) * ctm
+                        except ValueError:
+                            pass
+                    operands.clear()
+                elif tok == "Do":
+                    if operands and operands[-1].startswith("/"):
+                        name = _unescape_pdf_name(operands[-1][1:])
+                        img_xref = None
+                        form_xref = None
+                        for owner in reversed(scope_stack):
+                            img_xref = images_by_owner.get(owner, {}).get(name)
+                            if img_xref is not None:
+                                break
+                            form_xref = forms_by_owner.get(owner, {}).get(name)
+                            if form_xref is not None:
+                                break
+                        if img_xref is None and form_xref is None:
+                            img_xref = fallback_images.get(name)
+                            if img_xref is None:
+                                form_xref = fallback_forms.get(name)
+
+                        if img_xref is not None:
+                            w_pt = math.hypot(ctm.a, ctm.b)
+                            h_pt = math.hypot(ctm.c, ctm.d)
+                            if w_pt > 0 and h_pt > 0:
+                                xref_pages.setdefault(img_xref, set()).add(pno)
+                                prev_w, prev_h = max_render_in.get(img_xref, (0.0, 0.0))
+                                max_render_in[img_xref] = (
+                                    max(prev_w, w_pt / 72.0),
+                                    max(prev_h, h_pt / 72.0),
+                                )
+                        elif form_xref is not None and form_xref not in active_forms and len(active_forms) < 16:
+                            if form_xref not in form_stream_cache:
+                                try:
+                                    form_stream_cache[form_xref] = doc.xref_stream(form_xref)
+                                except Exception:
+                                    form_stream_cache[form_xref] = b""
+                            if form_xref not in form_matrix_cache:
+                                form_matrix_cache[form_xref] = _get_form_matrix(doc, form_xref)
+                            f_ctm = form_matrix_cache[form_xref] * ctm
+                            walk_stream(
+                                form_stream_cache[form_xref],
+                                f_ctm,
+                                scope_stack + (form_xref,),
+                                active_forms | {form_xref},
+                            )
+                    operands.clear()
+                elif c0 == "/" or c0 in "0123456789+-.":
+                    operands.append(tok)
+                    if len(operands) > 12:
+                        del operands[:-8]
+                else:
+                    operands.clear()
+
+        walk_stream(page.read_contents(), fitz.Matrix(1, 0, 0, 1, 0, 0), (0,), frozenset())
+
+    return (smask_map, smask_parents, max_render_in, xref_pages, xref_dims)
 
 
-def extract_unshared_smask(doc, smask_xref, smask_parents):
-    """Extract raw grayscale bytes for an unshared SMask on the main PyMuPDF thread."""
-    if smask_xref <= 0 or len(smask_parents.get(smask_xref, ())) != 1:
+def _worker_resize_smask(doc, smask_xref, new_w, new_h):
+    """Decode, resize, and zlib-compress an unshared grayscale SMask inside a worker process."""
+    if smask_xref <= 0:
         return None
     try:
         m_pix = fitz.Pixmap(doc, smask_xref)
@@ -312,9 +394,251 @@ def extract_unshared_smask(doc, smask_xref, smask_parents):
             m_pix = fitz.Pixmap(m_pix, 0)
         if m_pix.colorspace != fitz.csGRAY:
             m_pix = fitz.Pixmap(fitz.csGRAY, m_pix)
-        return (smask_xref, m_pix.width, m_pix.height, m_pix.samples)
+        if (m_pix.width, m_pix.height) == (new_w, new_h):
+            return None
+        m_img = Image.frombytes("L", (m_pix.width, m_pix.height), m_pix.samples)
+        m_pix = None
+        m_img = m_img.resize((new_w, new_h), LANCZOS)
+        return (smask_xref, zlib.compress(m_img.tobytes()))
     except Exception:
         return None
+
+
+def _worker_process_web_image(task):
+    """Full Pass 1 worker: decode + CMYK->sRGB + Lanczos + MozJPEG 4.0.3 + SMask in parallel."""
+    (
+        xref,
+        max_w_in,
+        max_h_in,
+        smask_xref,
+        smask_unshared,
+        dpi_threshold,
+        target_dpi,
+        jpeg_quality,
+        min_pixels,
+        tmpdir,
+    ) = task
+
+    doc = _WORKER_DOC
+
+    if (
+        doc.xref_get_key(xref, "ImageMask")[1].lower() == "true"
+        or doc.xref_get_key(xref, "Mask")[0] != "null"
+        or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
+    ):
+        return (xref, "skip", None)
+
+    pix = fitz.Pixmap(doc, xref)
+    orig_w, orig_h = pix.width, pix.height
+
+    if orig_w < min_pixels and orig_h < min_pixels:
+        return (xref, "skip", None)
+
+    if (
+        smask_xref > 0
+        and pix.colorspace
+        and pix.colorspace.n == 4
+        and doc.xref_get_key(smask_xref, "Matte")[0] != "null"
+    ):
+        return (xref, "skip", None)
+
+    if pix.alpha:
+        pix = fitz.Pixmap(pix, 0)
+
+    if pix.colorspace and pix.colorspace.n == 1:
+        target_mode, pdf_cs = "L", "/DeviceGray"
+        if pix.colorspace != fitz.csGRAY:
+            pix = fitz.Pixmap(fitz.csGRAY, pix)
+    else:
+        target_mode, pdf_cs = "RGB", "/DeviceRGB"
+        if pix.colorspace != fitz.csRGB:
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+
+    pil_img = Image.frombytes(target_mode, (orig_w, orig_h), pix.samples)
+    pix = None
+
+    eff_dpi = min(orig_w / max_w_in, orig_h / max_h_in)
+    new_w, new_h = orig_w, orig_h
+    was_downsampled = False
+
+    if eff_dpi > dpi_threshold:
+        scale = target_dpi / eff_dpi
+        new_w = max(1, round(orig_w * scale))
+        new_h = max(1, round(orig_h * scale))
+        if new_w < orig_w or new_h < orig_h:
+            pil_img = pil_img.resize((new_w, new_h), LANCZOS)
+            was_downsampled = True
+
+    tmp_jpg = os.path.join(tmpdir, f"web_{os.getpid()}.jpg")
+    jpeg_bytes = encode_mozjpeg(pil_img, jpeg_quality, tmp_jpg, subsampling="4:2:0")
+
+    orig_stream_len = len(doc.xref_stream_raw(xref))
+    orig_cs = doc.xref_get_key(xref, "ColorSpace")[1]
+    needs_cs_cleanup = orig_cs not in ("/DeviceRGB", "/DeviceGray")
+
+    if not needs_cs_cleanup and len(jpeg_bytes) >= orig_stream_len:
+        return (xref, "skip", None)
+
+    smask_out = _worker_resize_smask(doc, smask_xref, new_w, new_h) if (was_downsampled and smask_unshared) else None
+    return (xref, "ok", (jpeg_bytes, new_w, new_h, pdf_cs, was_downsampled, smask_out))
+
+
+def _worker_process_print_image(task):
+    """Full Pass 2 worker: header DPI check -> parallel decode + Lanczos + print-safe re-encode."""
+    (
+        xref,
+        max_w_in,
+        max_h_in,
+        smask_xref,
+        smask_unshared,
+        dpi_threshold,
+        target_dpi,
+        jpeg_quality,
+        min_pixels,
+    ) = task
+
+    doc = _WORKER_DOC
+
+    if (
+        doc.xref_get_key(xref, "ImageMask")[1].lower() == "true"
+        or doc.xref_get_key(xref, "Mask")[0] != "null"
+        or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
+    ):
+        return (xref, "skip", None)
+
+    _, cs_val = doc.xref_get_key(xref, "ColorSpace")
+    if "/Indexed" in cs_val or "/Separation" in cs_val or "/DeviceN" in cs_val:
+        return (xref, "skip", None)
+
+    if smask_xref > 0 and doc.xref_get_key(smask_xref, "Matte")[0] != "null":
+        return (xref, "skip", None)
+
+    # Fast header-only DPI check: avoid decoding compliant (<= 330 PPI) print images at all
+    w_key = doc.xref_get_key(xref, "Width")[1]
+    h_key = doc.xref_get_key(xref, "Height")[1]
+    if w_key.isdigit() and h_key.isdigit():
+        hdr_w, hdr_h = int(w_key), int(h_key)
+        if hdr_w < min_pixels and hdr_h < min_pixels:
+            return (xref, "skip", None)
+        if min(hdr_w / max_w_in, hdr_h / max_h_in) <= dpi_threshold:
+            return (xref, "skip", None)
+
+    pix = fitz.Pixmap(doc, xref)
+    orig_w, orig_h = pix.width, pix.height
+
+    if orig_w < min_pixels and orig_h < min_pixels:
+        return (xref, "skip", None)
+
+    eff_dpi = min(orig_w / max_w_in, orig_h / max_h_in)
+    if eff_dpi <= dpi_threshold:
+        return (xref, "skip", None)
+
+    scale = target_dpi / eff_dpi
+    new_w = max(1, round(orig_w * scale))
+    new_h = max(1, round(orig_h * scale))
+    if new_w >= orig_w and new_h >= orig_h:
+        return (xref, "skip", None)
+
+    if pix.alpha:
+        pix = fitz.Pixmap(pix, 0)
+
+    n_comp = pix.colorspace.n if pix.colorspace else 0
+    orig_stream_len = len(doc.xref_stream_raw(xref))
+
+    if n_comp in (1, 3):
+        mode = "L" if n_comp == 1 else "RGB"
+        pil_img = Image.frombytes(mode, (orig_w, orig_h), pix.samples)
+        pix = None
+        pil_img = pil_img.resize((new_w, new_h), LANCZOS)
+        new_bytes = encode_print_baseline_jpeg(pil_img, jpeg_quality)
+        if len(new_bytes) >= orig_stream_len:
+            return (xref, "skip", None)
+        smask_out = _worker_resize_smask(doc, smask_xref, new_w, new_h) if smask_unshared else None
+        return (xref, "ok", (new_bytes, "/DCTDecode", new_w, new_h, smask_out))
+
+    if n_comp == 4:
+        pil_img = Image.frombytes("CMYK", (orig_w, orig_h), pix.samples)
+        pix = None
+        pil_img = pil_img.resize((new_w, new_h), LANCZOS)
+        comp_bytes = zlib.compress(pil_img.tobytes())
+        if len(comp_bytes) >= orig_stream_len:
+            return (xref, "kept_cmyk", None)
+        smask_out = _worker_resize_smask(doc, smask_xref, new_w, new_h) if smask_unshared else None
+        return (xref, "ok", (comp_bytes, "/FlateDecode", new_w, new_h, smask_out))
+
+    return (xref, "skip", None)
+
+
+def _worker_encode_cover(task):
+    """CPU-bound Pass 4 worker: encode one cover format (jpg, webp, or avif)."""
+    fmt, w, h, rgb_bytes, quality, subsampling, avif_speed, tmpdir = task
+    cover_img = Image.frombytes("RGB", (w, h), rgb_bytes)
+
+    if fmt == "jpg":
+        tmp_jpg = os.path.join(tmpdir, f"cover_{os.getpid()}.jpg")
+        return ("jpg", encode_mozjpeg(cover_img, quality, tmp_jpg, subsampling=subsampling))
+
+    buf = io.BytesIO()
+    if fmt == "webp":
+        cover_img.save(buf, format="WEBP", quality=quality, method=6)
+        return ("webp", buf.getvalue())
+
+    if fmt == "avif":
+        cover_img.save(buf, format="AVIF", quality=quality, subsampling=subsampling, speed=avif_speed)
+        return ("avif", buf.getvalue())
+
+    raise ValueError(f"Unsupported cover format: {fmt}")
+
+
+def collect_image_usage_parallel(page_count, executor, reporter, prog_start, prog_end):
+    """Scan all pages across all workers ONCE and merge into a reusable layout map."""
+    t0 = time.perf_counter()
+    reporter.set_step(f"Scanning PDF image layout ({MAX_WORKERS} workers)...")
+
+    if page_count <= 0:
+        reporter.set_progress(prog_end)
+        return ({}, {}, {}, {}, {})
+
+    chunk_size = max(1, page_count // (MAX_WORKERS * 4))
+    chunks = [list(range(i, min(i + chunk_size, page_count))) for i in range(0, page_count, chunk_size)]
+
+    pending = {executor.submit(_worker_scan_pages, c) for c in chunks}
+    total = len(pending)
+    completed = 0
+
+    smask_map = {}
+    smask_parents = {}
+    max_render_in = {}
+    xref_pages = {}
+    xref_dims = {}
+
+    while pending:
+        reporter.check_cancelled()
+        done, pending = concurrent.futures.wait(
+            pending,
+            timeout=0.2,
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        for fut in done:
+            s_map, s_par, m_ren, x_pgs, x_dims = fut.result()
+            smask_map.update(s_map)
+            for sm, parents in s_par.items():
+                smask_parents.setdefault(sm, set()).update(parents)
+            for xref, (w_in, h_in) in m_ren.items():
+                prev_w, prev_h = max_render_in.get(xref, (0.0, 0.0))
+                max_render_in[xref] = (max(prev_w, w_in), max(prev_h, h_in))
+            for xref, pages in x_pgs.items():
+                xref_pages.setdefault(xref, set()).update(pages)
+            xref_dims.update(x_dims)
+
+            completed += 1
+            reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
+
+    elapsed = time.perf_counter() - t0
+    smask_xrefs = set(smask_parents.keys())
+    unique_imgs = sum(1 for x in max_render_in if x not in smask_xrefs)
+    reporter.log(f"Layout scan ({elapsed:.1f}s): {page_count} pages, {unique_imgs} unique images mapped.")
+    return (smask_map, smask_parents, max_render_in, xref_pages, xref_dims)
 
 
 def apply_smask_update(doc, smask_out, new_w, new_h):
@@ -335,422 +659,276 @@ def apply_smask_update(doc, smask_out, new_w, new_h):
         pass
 
 
-def optimize_web_images(doc, executor, tmpdir, reporter, prog_start, prog_end):
-    """Pass 1: Parallel downsample + CMYK->sRGB + ICC strip + MozJPEG 4.0.3."""
-    reporter.set_step(f"Pass 1/4: Optimizing images for web ({MAX_WORKERS} threads, MozJPEG 4.0.3)...")
-    smask_map, smask_parents, max_render_in, _ = collect_image_usage(doc)
+def optimize_web_images(doc, image_usage, executor, tmpdir, reporter, prog_start, prog_end):
+    """Pass 1: Full-parallel decode + CMYK->sRGB + downsample + MozJPEG 4.0.3."""
+    t0 = time.perf_counter()
+    reporter.set_step(f"Pass 1/4: Optimizing images for web ({MAX_WORKERS} workers, MozJPEG 4.0.3)...")
+    smask_map, smask_parents, max_render_in, _, _ = image_usage
     smask_xrefs = set(smask_parents.keys())
 
-    items = [(x, dims) for x, dims in max_render_in.items() if x not in smask_xrefs]
-    if not items:
+    tasks = []
+    for xref, (max_w_in, max_h_in) in max_render_in.items():
+        if xref in smask_xrefs:
+            continue
+        smask_xref = smask_map.get(xref, 0)
+        smask_unshared = smask_xref > 0 and len(smask_parents.get(smask_xref, ())) == 1
+        tasks.append((
+            xref,
+            max_w_in,
+            max_h_in,
+            smask_xref,
+            smask_unshared,
+            WEB_DPI_THRESHOLD,
+            WEB_TARGET_DPI,
+            WEB_JPEG_QUALITY,
+            MIN_IMAGE_PIXELS,
+            tmpdir,
+        ))
+
+    if not tasks:
         reporter.set_progress(prog_end)
         return
 
-    total = len(items)
+    pending = {executor.submit(_worker_process_web_image, t): t[0] for t in tasks}
+    total = len(pending)
     completed = 0
     optimized_count = 0
     downsampled_count = 0
     skipped_count = 0
 
-    in_flight = {}  # future -> xref
-    max_in_flight = max(MAX_WORKERS * 2, 4)
-
-    def drain(wait_all=False):
-        nonlocal completed, optimized_count, downsampled_count, skipped_count
-        while in_flight:
-            reporter.check_cancelled()
-            done, _ = concurrent.futures.wait(
-                in_flight.keys(),
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
-            for fut in done:
-                xref = in_flight.pop(fut)
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                try:
-                    _, status, payload = fut.result()
-                    if status == "ok":
-                        jpeg_bytes, new_w, new_h, pdf_cs, was_downsampled, smask_out = payload
-                        doc.update_stream(xref, jpeg_bytes, compress=False)
-                        doc.xref_set_key(xref, "Width", str(new_w))
-                        doc.xref_set_key(xref, "Height", str(new_h))
-                        doc.xref_set_key(xref, "BitsPerComponent", "8")
-                        doc.xref_set_key(xref, "ColorSpace", pdf_cs)
-                        doc.xref_set_key(xref, "Filter", "/DCTDecode")
-                        doc.xref_set_key(xref, "DecodeParms", "null")
-                        doc.xref_set_key(xref, "Decode", "null")
-                        doc.xref_set_key(xref, "Intent", "null")
-                        apply_smask_update(doc, smask_out, new_w, new_h)
-                        optimized_count += 1
-                        if was_downsampled:
-                            downsampled_count += 1
-                    else:
-                        skipped_count += 1
-                except Exception as exc:
-                    reporter.log(f"Skipped web image xref {xref}: {exc}", level="warn")
-                    skipped_count += 1
-
-            if not wait_all and len(in_flight) < max_in_flight:
-                break
-
-    for xref, (max_w_in, max_h_in) in items:
+    while pending:
         reporter.check_cancelled()
-        if len(in_flight) >= max_in_flight:
-            drain(wait_all=False)
-
-        try:
-            if (
-                doc.xref_get_key(xref, "ImageMask")[1].lower() == "true"
-                or doc.xref_get_key(xref, "Mask")[0] != "null"
-                or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
-            ):
-                skipped_count += 1
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            smask_xref = smask_map.get(xref, 0)
-            pix = fitz.Pixmap(doc, xref)
-            orig_w, orig_h = pix.width, pix.height
-
-            if orig_w < MIN_IMAGE_PIXELS and orig_h < MIN_IMAGE_PIXELS:
-                skipped_count += 1
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            if (
-                smask_xref > 0
-                and pix.colorspace
-                and pix.colorspace.n == 4
-                and doc.xref_get_key(smask_xref, "Matte")[0] != "null"
-            ):
-                skipped_count += 1
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            if pix.alpha:
-                pix = fitz.Pixmap(pix, 0)
-
-            if pix.colorspace and pix.colorspace.n == 1:
-                target_mode, pdf_cs = "L", "/DeviceGray"
-                if pix.colorspace != fitz.csGRAY:
-                    pix = fitz.Pixmap(fitz.csGRAY, pix)
-            else:
-                target_mode, pdf_cs = "RGB", "/DeviceRGB"
-                if pix.colorspace != fitz.csRGB:
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
-
-            samples = pix.samples
-            pix = None
-
-            eff_dpi = min(orig_w / max_w_in, orig_h / max_h_in)
-            new_w, new_h = orig_w, orig_h
-            was_downsampled = False
-
-            if eff_dpi > WEB_DPI_THRESHOLD:
-                scale = WEB_TARGET_DPI / eff_dpi
-                new_w = max(1, round(orig_w * scale))
-                new_h = max(1, round(orig_h * scale))
-                if new_w < orig_w or new_h < orig_h:
-                    was_downsampled = True
-
-            orig_stream_len = len(doc.xref_stream_raw(xref))
-            orig_cs = doc.xref_get_key(xref, "ColorSpace")[1]
-            needs_cs_cleanup = orig_cs not in ("/DeviceRGB", "/DeviceGray")
-            smask_info = extract_unshared_smask(doc, smask_xref, smask_parents) if was_downsampled else None
-
-            task = (
-                xref,
-                target_mode,
-                pdf_cs,
-                orig_w,
-                orig_h,
-                samples,
-                new_w,
-                new_h,
-                was_downsampled,
-                WEB_JPEG_QUALITY,
-                orig_stream_len,
-                needs_cs_cleanup,
-                smask_info,
-                tmpdir,
-            )
-            fut = executor.submit(_worker_encode_web_image, task)
-            in_flight[fut] = xref
-
-        except Exception as exc:
-            reporter.log(f"Skipped web image xref {xref}: {exc}", level="warn")
-            skipped_count += 1
+        done, _ = concurrent.futures.wait(
+            pending.keys(),
+            timeout=0.2,
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        for fut in done:
+            xref = pending.pop(fut)
             completed += 1
             reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
+            try:
+                _, status, payload = fut.result()
+                if status == "ok":
+                    jpeg_bytes, new_w, new_h, pdf_cs, was_downsampled, smask_out = payload
+                    doc.update_stream(xref, jpeg_bytes, compress=False)
+                    doc.xref_set_key(xref, "Width", str(new_w))
+                    doc.xref_set_key(xref, "Height", str(new_h))
+                    doc.xref_set_key(xref, "BitsPerComponent", "8")
+                    doc.xref_set_key(xref, "ColorSpace", pdf_cs)
+                    doc.xref_set_key(xref, "Filter", "/DCTDecode")
+                    doc.xref_set_key(xref, "DecodeParms", "null")
+                    doc.xref_set_key(xref, "Decode", "null")
+                    doc.xref_set_key(xref, "Intent", "null")
+                    apply_smask_update(doc, smask_out, new_w, new_h)
+                    optimized_count += 1
+                    if was_downsampled:
+                        downsampled_count += 1
+                else:
+                    skipped_count += 1
+            except Exception as exc:
+                reporter.log(f"Skipped web image xref {xref}: {exc}", level="warn")
+                skipped_count += 1
 
-    drain(wait_all=True)
-
+    elapsed = time.perf_counter() - t0
     reporter.log(
-        f"Web images: {optimized_count} re-encoded ({downsampled_count} downsampled to {WEB_TARGET_DPI} PPI), "
-        f"{skipped_count} kept as-is."
+        f"Web images ({elapsed:.1f}s): {optimized_count} re-encoded "
+        f"({downsampled_count} downsampled to {WEB_TARGET_DPI} PPI), {skipped_count} kept as-is."
     )
 
 
-def optimize_print_images(doc, executor, reporter, prog_start, prog_end):
-    """Pass 2: Parallel print-safe 300 PPI cap. Preserves original color space & ICC profiles."""
+def optimize_print_images(doc, image_usage, executor, reporter, prog_start, prog_end):
+    """Pass 2: Full-parallel print-safe 300 PPI cap. Returns dict of updated (w, h) per xref."""
+    updated_dims = {}
     if not PRINT_CAP_OVERSIZED_DPI:
         reporter.set_progress(prog_end)
-        return
+        return updated_dims
 
-    reporter.set_step(f"Pass 2/4: Checking print images for >{PRINT_DPI_THRESHOLD} PPI ({MAX_WORKERS} threads)...")
-    smask_map, smask_parents, max_render_in, _ = collect_image_usage(doc)
+    t0 = time.perf_counter()
+    reporter.set_step(f"Pass 2/4: Checking print images for >{PRINT_DPI_THRESHOLD} PPI ({MAX_WORKERS} workers)...")
+    smask_map, smask_parents, max_render_in, _, _ = image_usage
     smask_xrefs = set(smask_parents.keys())
 
-    items = [(x, dims) for x, dims in max_render_in.items() if x not in smask_xrefs]
-    if not items:
-        reporter.set_progress(prog_end)
-        return
+    tasks = []
+    for xref, (max_w_in, max_h_in) in max_render_in.items():
+        if xref in smask_xrefs:
+            continue
+        smask_xref = smask_map.get(xref, 0)
+        smask_unshared = smask_xref > 0 and len(smask_parents.get(smask_xref, ())) == 1
+        tasks.append((
+            xref,
+            max_w_in,
+            max_h_in,
+            smask_xref,
+            smask_unshared,
+            PRINT_DPI_THRESHOLD,
+            PRINT_TARGET_DPI,
+            PRINT_RGB_JPEG_QUALITY,
+            MIN_IMAGE_PIXELS,
+        ))
 
-    total = len(items)
+    if not tasks:
+        reporter.set_progress(prog_end)
+        return updated_dims
+
+    pending = {executor.submit(_worker_process_print_image, t): t[0] for t in tasks}
+    total = len(pending)
     completed = 0
     downsampled_count = 0
     kept_cmyk_jpeg_count = 0
 
-    in_flight = {}
-    max_in_flight = max(MAX_WORKERS * 2, 4)
-
-    def drain(wait_all=False):
-        nonlocal completed, downsampled_count, kept_cmyk_jpeg_count
-        while in_flight:
-            reporter.check_cancelled()
-            done, _ = concurrent.futures.wait(
-                in_flight.keys(),
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
-            for fut in done:
-                xref = in_flight.pop(fut)
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                try:
-                    _, status, payload = fut.result()
-                    if status == "ok":
-                        new_bytes, filter_name, new_w, new_h, smask_out = payload
-                        doc.update_stream(xref, new_bytes, compress=False)
-                        doc.xref_set_key(xref, "Width", str(new_w))
-                        doc.xref_set_key(xref, "Height", str(new_h))
-                        doc.xref_set_key(xref, "BitsPerComponent", "8")
-                        doc.xref_set_key(xref, "Filter", filter_name)
-                        doc.xref_set_key(xref, "DecodeParms", "null")
-                        doc.xref_set_key(xref, "Decode", "null")
-                        apply_smask_update(doc, smask_out, new_w, new_h)
-                        downsampled_count += 1
-                    elif status == "kept_cmyk":
-                        kept_cmyk_jpeg_count += 1
-                except Exception as exc:
-                    reporter.log(f"Skipped print image xref {xref}: {exc}", level="warn")
-
-            if not wait_all and len(in_flight) < max_in_flight:
-                break
-
-    for xref, (max_w_in, max_h_in) in items:
+    while pending:
         reporter.check_cancelled()
-        if len(in_flight) >= max_in_flight:
-            drain(wait_all=False)
-
-        try:
-            if (
-                doc.xref_get_key(xref, "ImageMask")[1].lower() == "true"
-                or doc.xref_get_key(xref, "Mask")[0] != "null"
-                or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
-            ):
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            _, cs_val = doc.xref_get_key(xref, "ColorSpace")
-            if "/Indexed" in cs_val or "/Separation" in cs_val or "/DeviceN" in cs_val:
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            smask_xref = smask_map.get(xref, 0)
-            if smask_xref > 0 and doc.xref_get_key(smask_xref, "Matte")[0] != "null":
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            pix = fitz.Pixmap(doc, xref)
-            orig_w, orig_h = pix.width, pix.height
-
-            if orig_w < MIN_IMAGE_PIXELS and orig_h < MIN_IMAGE_PIXELS:
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            eff_dpi = min(orig_w / max_w_in, orig_h / max_h_in)
-            if eff_dpi <= PRINT_DPI_THRESHOLD:
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            scale = PRINT_TARGET_DPI / eff_dpi
-            new_w = max(1, round(orig_w * scale))
-            new_h = max(1, round(orig_h * scale))
-            if new_w >= orig_w and new_h >= orig_h:
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            if pix.alpha:
-                pix = fitz.Pixmap(pix, 0)
-
-            n_comp = pix.colorspace.n if pix.colorspace else 0
-            if n_comp not in (1, 3, 4):
-                completed += 1
-                reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
-                continue
-
-            samples = pix.samples
-            pix = None
-
-            orig_stream_len = len(doc.xref_stream_raw(xref))
-            smask_info = extract_unshared_smask(doc, smask_xref, smask_parents)
-
-            task = (
-                xref,
-                n_comp,
-                orig_w,
-                orig_h,
-                samples,
-                new_w,
-                new_h,
-                orig_stream_len,
-                PRINT_RGB_JPEG_QUALITY,
-                smask_info,
-            )
-            fut = executor.submit(_worker_encode_print_image, task)
-            in_flight[fut] = xref
-
-        except Exception as exc:
-            reporter.log(f"Skipped print image xref {xref}: {exc}", level="warn")
+        done, _ = concurrent.futures.wait(
+            pending.keys(),
+            timeout=0.2,
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        for fut in done:
+            xref = pending.pop(fut)
             completed += 1
             reporter.set_progress(prog_start + (prog_end - prog_start) * (completed / total))
+            try:
+                _, status, payload = fut.result()
+                if status == "ok":
+                    new_bytes, filter_name, new_w, new_h, smask_out = payload
+                    doc.update_stream(xref, new_bytes, compress=False)
+                    doc.xref_set_key(xref, "Width", str(new_w))
+                    doc.xref_set_key(xref, "Height", str(new_h))
+                    doc.xref_set_key(xref, "BitsPerComponent", "8")
+                    doc.xref_set_key(xref, "Filter", filter_name)
+                    doc.xref_set_key(xref, "DecodeParms", "null")
+                    doc.xref_set_key(xref, "Decode", "null")
+                    apply_smask_update(doc, smask_out, new_w, new_h)
+                    updated_dims[xref] = (new_w, new_h)
+                    downsampled_count += 1
+                elif status == "kept_cmyk":
+                    kept_cmyk_jpeg_count += 1
+            except Exception as exc:
+                reporter.log(f"Skipped print image xref {xref}: {exc}", level="warn")
 
-    drain(wait_all=True)
-
+    elapsed = time.perf_counter() - t0
     if downsampled_count:
-        reporter.log(f"Print images: {downsampled_count} oversized image(s) capped to {PRINT_TARGET_DPI} PPI.")
+        reporter.log(f"Print images ({elapsed:.1f}s): {downsampled_count} oversized image(s) capped to {PRINT_TARGET_DPI} PPI.")
     else:
-        reporter.log(f"Print images: All images within {PRINT_TARGET_DPI} PPI print target (or kept lossless).")
+        reporter.log(f"Print images ({elapsed:.1f}s): All images within {PRINT_TARGET_DPI} PPI print target (or kept lossless).")
     if kept_cmyk_jpeg_count:
         reporter.log(
             f"Note: {kept_cmyk_jpeg_count} high-PPI CMYK JPEG(s) were left untouched to avoid RIP color-inversion "
             f"or file bloat. Cap 'Maximum Image Resolution: 300 dpi' in Scribus export to shrink those at source.",
             level="warn",
         )
+    return updated_dims
 
 
-def run_print_preflight(pdf_path, reporter):
-    """Read-only print preflight audit on the generated print PDF."""
-    reporter.set_step("Pass 2/4: Running print preflight checks...")
+def is_rgb_colorspace(doc, xref, cs_name):
+    """Detect 3-channel RGB color spaces from PDF metadata without decoding image pixels."""
+    if cs_name in ("DeviceRGB", "CalRGB"):
+        return True
+    if cs_name in ("DeviceCMYK", "DeviceGray", "CalGray"):
+        return False
+
+    cs_type, cs_val = doc.xref_get_key(xref, "ColorSpace")
+    if cs_type == "xref":
+        m = re.match(r"(\d+)", cs_val)
+        if m:
+            cs_val = doc.xref_object(int(m.group(1)), compressed=True)
+
+    if "/DeviceRGB" in cs_val or "/CalRGB" in cs_val:
+        return True
+    if "/ICCBased" in cs_val:
+        m = re.search(r"(\d+)\s+0\s+R", cs_val)
+        if m and doc.xref_get_key(int(m.group(1)), "N")[1] == "3":
+            return True
+    return False
+
+
+def collect_print_preflight_warnings(doc, image_usage, updated_dims):
+    """Fast metadata-only print preflight audit reusing the already-computed parallel layout map."""
     warnings = []
+    page_count = len(doc)
 
-    doc = fitz.open(pdf_path)
-    try:
-        page_count = len(doc)
-        file_mb = os.path.getsize(pdf_path) / (1024 * 1024)
+    if page_count % 2 != 0:
+        warnings.append(f"Odd page count ({page_count} pages) — print bindings require an even number of pages.")
+    elif page_count % 4 != 0:
+        warnings.append(f"Page count ({page_count}) is not a multiple of 4 (fine for perfect-bound, check if saddle-stitched).")
 
-        if file_mb > PRINT_MAX_SIZE_MB:
-            warnings.append(f"File size is {file_mb:.1f} MB (exceeds {PRINT_MAX_SIZE_MB} MB upload cap).")
+    page_sizes = set()
+    unembedded_fonts = set()
+    for page in doc:
+        page_sizes.add((round(page.rect.width, 1), round(page.rect.height, 1)))
+        for f in page.get_fonts(full=True):
+            ext, ftype, basefont = f[1], f[2], f[3]
+            if ext == "n/a" and ftype != "Type3":
+                unembedded_fonts.add(basefont or f[4] or f"xref {f[0]}")
 
-        if page_count % 2 != 0:
-            warnings.append(f"Odd page count ({page_count} pages) — print bindings require an even number of pages.")
-        elif page_count % 4 != 0:
-            warnings.append(f"Page count ({page_count}) is not a multiple of 4 (fine for perfect-bound, check if saddle-stitched).")
+    if len(page_sizes) > 1:
+        dims_str = ", ".join(f"{w/72:.2f}x{h/72:.2f}\"" for w, h in sorted(page_sizes))
+        warnings.append(f"Inconsistent page dimensions detected: {dims_str}.")
 
-        page_sizes = set()
-        unembedded_fonts = set()
-        for page in doc:
-            page_sizes.add((round(page.rect.width, 1), round(page.rect.height, 1)))
-            for f in page.get_fonts(full=True):
-                ext, ftype, basefont = f[1], f[2], f[3]
-                if ext == "n/a" and ftype != "Type3":
-                    unembedded_fonts.add(basefont or f[4] or f"xref {f[0]}")
+    if unembedded_fonts:
+        warnings.append(f"Unembedded font(s) found: {', '.join(sorted(unembedded_fonts))}.")
 
-        if len(page_sizes) > 1:
-            dims_str = ", ".join(f"{w/72:.2f}x{h/72:.2f}\"" for w, h in sorted(page_sizes))
-            warnings.append(f"Inconsistent page dimensions detected: {dims_str}.")
+    cat_xref = doc.pdf_catalog()
+    if doc.xref_get_key(cat_xref, "OutputIntents")[0] == "null":
+        warnings.append("No PDF /OutputIntents color profile found (export as PDF/X-1a, PDF/X-3, or PDF/X-4 if your printer requires one).")
 
-        if unembedded_fonts:
-            warnings.append(f"Unembedded font(s) found: {', '.join(sorted(unembedded_fonts))}.")
+    spot_names = set()
+    for xref in range(1, doc.xref_length()):
+        obj = doc.xref_object(xref, compressed=True)
+        if "/Separation" in obj:
+            for m in re.finditer(r"/Separation\s*/([^\s/\[\]<>()]+)", obj):
+                name = m.group(1)
+                if name not in ("All", "None"):
+                    spot_names.add(name)
+        elif "/DeviceN" in obj:
+            spot_names.add("DeviceN")
+    if spot_names:
+        warnings.append(f"Spot/Pantone color space(s) detected: {', '.join(sorted(spot_names))} (digital CMYK presses may shift or reject these).")
 
-        cat_xref = doc.pdf_catalog()
-        if doc.xref_get_key(cat_xref, "OutputIntents")[0] == "null":
-            warnings.append("No PDF /OutputIntents color profile found (export as PDF/X-1a, PDF/X-3, or PDF/X-4 if your printer requires one).")
+    _, smask_parents, max_render_in, xref_pages, xref_dims = image_usage
+    smask_xrefs = set(smask_parents.keys())
+    low_res_hits = []
+    rgb_count = 0
 
-        spot_names = set()
-        for xref in range(1, doc.xref_length()):
-            obj = doc.xref_object(xref, compressed=True)
-            if "/Separation" in obj:
-                for m in re.finditer(r"/Separation\s*/([^\s/\[\]<>()]+)", obj):
-                    name = m.group(1)
-                    if name not in ("All", "None"):
-                        spot_names.add(name)
-            elif "/DeviceN" in obj:
-                spot_names.add("DeviceN")
-        if spot_names:
-            warnings.append(f"Spot/Pantone color space(s) detected: {', '.join(sorted(spot_names))} (digital CMYK presses may shift or reject these).")
-
-        _, smask_parents, max_render_in, xref_pages = collect_image_usage(doc)
-        smask_xrefs = set(smask_parents.keys())
-        low_res_hits = []
-        rgb_count = 0
-
-        for xref, (max_w_in, max_h_in) in max_render_in.items():
-            if xref in smask_xrefs:
+    for xref, (max_w_in, max_h_in) in max_render_in.items():
+        if xref in smask_xrefs:
+            continue
+        try:
+            if doc.xref_get_key(xref, "ImageMask")[1].lower() == "true":
                 continue
-            try:
-                if doc.xref_get_key(xref, "ImageMask")[1].lower() == "true":
-                    continue
-                if doc.xref_get_key(xref, "BitsPerComponent")[1] == "1":
-                    continue
-                pix = fitz.Pixmap(doc, xref)
-                w, h = pix.width, pix.height
-                n_comp = pix.colorspace.n if pix.colorspace else 0
-                pix = None
+            dims = xref_dims.get(xref)
+            if not dims:
+                continue
+            w, h, bpc, cs_name = dims
+            if xref in updated_dims:
+                w, h = updated_dims[xref]
+            if bpc == 1 or (w < MIN_IMAGE_PIXELS and h < MIN_IMAGE_PIXELS):
+                continue
 
-                if w < MIN_IMAGE_PIXELS and h < MIN_IMAGE_PIXELS:
-                    continue
+            if is_rgb_colorspace(doc, xref, cs_name):
+                rgb_count += 1
 
-                if n_comp == 3:
-                    rgb_count += 1
+            eff_dpi = min(w / max_w_in, h / max_h_in)
+            if eff_dpi < PRINT_MIN_DPI_WARN:
+                pages_str = ",".join(str(p) for p in sorted(xref_pages.get(xref, ())))
+                low_res_hits.append(f"p.{pages_str} ({int(round(eff_dpi))} PPI)")
+        except Exception:
+            pass
 
-                eff_dpi = min(w / max_w_in, h / max_h_in)
-                if eff_dpi < PRINT_MIN_DPI_WARN:
-                    pages_str = ",".join(str(p) for p in sorted(xref_pages.get(xref, ())))
-                    low_res_hits.append(f"p.{pages_str} ({int(round(eff_dpi))} PPI)")
-            except Exception:
-                pass
+    if low_res_hits:
+        sample = ", ".join(low_res_hits[:8])
+        extra = f" (+{len(low_res_hits) - 8} more)" if len(low_res_hits) > 8 else ""
+        warnings.append(f"Low-resolution image(s) below {PRINT_MIN_DPI_WARN} PPI: {sample}{extra}.")
 
-        if low_res_hits:
-            sample = ", ".join(low_res_hits[:8])
-            extra = f" (+{len(low_res_hits) - 8} more)" if len(low_res_hits) > 8 else ""
-            warnings.append(f"Low-resolution image(s) below {PRINT_MIN_DPI_WARN} PPI: {sample}{extra}.")
+    if WARN_ON_RGB_IN_PRINT and rgb_count > 0:
+        warnings.append(f"{rgb_count} RGB image(s) detected in print PDF (OK for digital presses that accept RGB, verify if CMYK-only is required).")
 
-        if WARN_ON_RGB_IN_PRINT and rgb_count > 0:
-            warnings.append(f"{rgb_count} RGB image(s) detected in print PDF (OK for digital presses that accept RGB, verify if CMYK-only is required).")
-
-    finally:
-        doc.close()
-
-    if warnings:
-        reporter.log("Print Preflight Warnings:", level="warn")
-        for w in warnings:
-            reporter.log(f"  - {w}", level="warn")
-    else:
-        reporter.log("Print Preflight Passed: No issues detected.", level="success")
+    return warnings
 
 
 def linearize_pdf(pdf_path, reporter):
-    """Apply Fast Web View linearization via qpdf."""
+    """Apply Fast Web View linearization via qpdf (runs entirely in local RAM/temp)."""
     qpdf = shutil.which("qpdf")
     if not qpdf:
         raise RuntimeError(
@@ -808,9 +986,13 @@ def clean_match(text, is_email=False):
     return valid_text.rstrip(".,;:!) \n\r")
 
 
-def pass1_online(input_pdf, output_pdf, executor, tmpdir, reporter):
+def pass1_online(input_pdf, output_pdf, output_label, image_usage, executor, tmpdir, reporter):
+    t0 = time.perf_counter()
     reporter.set_step("Pass 1/4: Injecting hyperlinks...")
-    reporter.set_progress(2)
+    reporter.set_progress(12)
+
+    # Exclude image extraction so rawdict only parses text characters
+    text_flags = getattr(fitz, "TEXTFLAGS_RAWDICT", fitz.TEXTFLAGS_DICT) & ~fitz.TEXT_PRESERVE_IMAGES
 
     doc = fitz.open(input_pdf)
     try:
@@ -836,12 +1018,12 @@ def pass1_online(input_pdf, output_pdf, executor, tmpdir, reporter):
 
         for page_idx, page in enumerate(doc, start=1):
             reporter.check_cancelled()
-            reporter.set_progress(2 + 14 * (page_idx / page_count))
+            reporter.set_progress(12 + 8 * (page_idx / page_count))
 
             full_text = ""
             char_bboxes = []
 
-            data = page.get_text("rawdict")
+            data = page.get_text("rawdict", flags=text_flags)
             for block in data.get("blocks", []):
                 if block.get("type") != 0:
                     continue
@@ -928,7 +1110,7 @@ def pass1_online(input_pdf, output_pdf, executor, tmpdir, reporter):
             process_matches(email_regex, is_email=True)
             process_matches(url_regex, is_email=False)
 
-        optimize_web_images(doc, executor, tmpdir, reporter, prog_start=16, prog_end=35)
+        optimize_web_images(doc, image_usage, executor, tmpdir, reporter, prog_start=20, prog_end=38)
 
         reporter.check_cancelled()
         reporter.set_step("Pass 1/4: Saving & linearizing web PDF...")
@@ -937,23 +1119,25 @@ def pass1_online(input_pdf, output_pdf, executor, tmpdir, reporter):
         doc.close()
 
     linearize_pdf(output_pdf, reporter)
-    reporter.set_progress(40)
+    reporter.set_progress(44)
 
     orig_mb = os.path.getsize(input_pdf) / (1024 * 1024)
     out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
     saved_pct = (1.0 - (out_mb / orig_mb)) * 100 if orig_mb > 0 else 0.0
+    elapsed = time.perf_counter() - t0
 
     reporter.log(
-        f"Pass 1 Complete -> {output_pdf} ({links_added} links | {orig_mb:.2f} MB -> {out_mb:.2f} MB, {saved_pct:.1f}% smaller)",
+        f"Pass 1 Complete ({elapsed:.1f}s) -> {output_label} ({links_added} links | {orig_mb:.2f} MB -> {out_mb:.2f} MB, {saved_pct:.1f}% smaller)",
         level="success",
     )
     if DEBUG_MODE:
-        reporter.log(f"DEBUG MODE ON: Red link boxes drawn in {output_pdf}", level="warn")
+        reporter.log(f"DEBUG MODE ON: Red link boxes drawn in {output_label}", level="warn")
 
 
-def pass2_print(input_pdf, output_pdf, executor, reporter):
+def pass2_print(input_pdf, output_pdf, output_label, image_usage, executor, reporter):
+    t0 = time.perf_counter()
     reporter.set_step("Pass 2/4: Preparing clean print-optimized PDF...")
-    reporter.set_progress(42)
+    reporter.set_progress(46)
 
     doc = fitz.open(input_pdf)
     try:
@@ -966,7 +1150,11 @@ def pass2_print(input_pdf, output_pdf, executor, reporter):
             for widget in list(page.widgets() or []):
                 page.delete_widget(widget)
 
-        optimize_print_images(doc, executor, reporter, prog_start=45, prog_end=58)
+        updated_dims = optimize_print_images(doc, image_usage, executor, reporter, prog_start=48, prog_end=60)
+
+        reporter.check_cancelled()
+        reporter.set_step("Pass 2/4: Running print preflight checks...")
+        warnings = collect_print_preflight_warnings(doc, image_usage, updated_dims)
 
         reporter.check_cancelled()
         reporter.set_step("Pass 2/4: Saving print-optimized PDF...")
@@ -974,18 +1162,27 @@ def pass2_print(input_pdf, output_pdf, executor, reporter):
     finally:
         doc.close()
 
-    reporter.set_progress(61)
-    run_print_preflight(output_pdf, reporter)
-    reporter.set_progress(65)
-
     out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
-    reporter.log(f"Pass 2 Complete -> {output_pdf} ({out_mb:.2f} MB)", level="success")
+    if out_mb > PRINT_MAX_SIZE_MB:
+        warnings.insert(0, f"File size is {out_mb:.1f} MB (exceeds {PRINT_MAX_SIZE_MB} MB upload cap).")
+
+    if warnings:
+        reporter.log("Print Preflight Warnings:", level="warn")
+        for w in warnings:
+            reporter.log(f"  - {w}", level="warn")
+    else:
+        reporter.log("Print Preflight Passed: No issues detected.", level="success")
+
+    reporter.set_progress(66)
+    elapsed = time.perf_counter() - t0
+    reporter.log(f"Pass 2 Complete ({elapsed:.1f}s) -> {output_label} ({out_mb:.2f} MB)", level="success")
 
 
-def pass3_ondemand(print_pdf, output_pdf, reporter):
+def pass3_ondemand(print_pdf, output_pdf, output_label, reporter):
     """Build shrunk/shimmied print PDF from Pass 2 so /OutputIntents & optimizations carry over."""
+    t0 = time.perf_counter()
     reporter.set_step(f"Pass 3/4: Scaling & shimming {ONDEMAND_SUFFIX} PDF...")
-    reporter.set_progress(67)
+    reporter.set_progress(68)
 
     src_doc = fitz.open(print_pdf)
     dest_doc = fitz.open(print_pdf)
@@ -995,7 +1192,7 @@ def pass3_ondemand(print_pdf, output_pdf, reporter):
 
         for i in range(orig_count):
             reporter.check_cancelled()
-            reporter.set_progress(67 + 15 * ((i + 1) / max(orig_count, 1)))
+            reporter.set_progress(68 + 13 * ((i + 1) / max(orig_count, 1)))
 
             src_page = src_doc[i]
             w, h = src_page.rect.width, src_page.rect.height
@@ -1036,15 +1233,17 @@ def pass3_ondemand(print_pdf, output_pdf, reporter):
         src_doc.close()
         dest_doc.close()
 
-    reporter.set_progress(85)
+    reporter.set_progress(84)
     out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
-    reporter.log(f"Pass 3 Complete -> {output_pdf} ({out_mb:.2f} MB)", level="success")
+    elapsed = time.perf_counter() - t0
+    reporter.log(f"Pass 3 Complete ({elapsed:.1f}s) -> {output_label} ({out_mb:.2f} MB)", level="success")
 
 
 def pass4_covers(input_pdf, base_name, executor, tmpdir, reporter):
     """Export Page 1 as MozJPEG + whichever of AVIF or WebP is smaller, encoded in parallel."""
+    t0 = time.perf_counter()
     reporter.set_step("Pass 4/4: Rendering & encoding cover images in parallel...")
-    reporter.set_progress(87)
+    reporter.set_progress(85)
 
     doc = fitz.open(input_pdf)
     try:
@@ -1059,53 +1258,59 @@ def pass4_covers(input_pdf, base_name, executor, tmpdir, reporter):
         doc.close()
 
     tasks = [
-        ("jpg", w, h, rgb_bytes, COVER_JPEG_QUALITY, COVER_AVIF_SPEED, tmpdir),
-        ("webp", w, h, rgb_bytes, COVER_WEBP_QUALITY, COVER_AVIF_SPEED, tmpdir),
-        ("avif", w, h, rgb_bytes, COVER_AVIF_QUALITY, COVER_AVIF_SPEED, tmpdir),
+        ("jpg", w, h, rgb_bytes, COVER_JPEG_QUALITY, COVER_JPEG_SUBSAMPLING, COVER_AVIF_SPEED, tmpdir),
+        ("webp", w, h, rgb_bytes, COVER_WEBP_QUALITY, "4:2:0", COVER_AVIF_SPEED, tmpdir),
+        ("avif", w, h, rgb_bytes, COVER_AVIF_QUALITY, COVER_AVIF_SUBSAMPLING, COVER_AVIF_SPEED, tmpdir),
     ]
 
-    futures = [executor.submit(_worker_encode_cover, t) for t in tasks]
+    pending = {executor.submit(_worker_encode_cover, t) for t in tasks}
     results = {}
     done_count = 0
 
-    for fut in concurrent.futures.as_completed(futures):
+    while pending:
         reporter.check_cancelled()
-        fmt, data = fut.result()
-        results[fmt] = data
-        done_count += 1
-        reporter.set_progress(87 + 12 * (done_count / len(tasks)))
+        done, pending = concurrent.futures.wait(
+            pending,
+            timeout=0.2,
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        for fut in done:
+            fmt, data = fut.result()
+            results[fmt] = data
+            done_count += 1
+            reporter.set_progress(85 + 9 * (done_count / len(tasks)))
 
-    jpg_output = f"{base_name}-{COVER_SUFFIX}.jpg"
-    avif_output = f"{base_name}-{COVER_SUFFIX}.avif"
-    webp_output = f"{base_name}-{COVER_SUFFIX}.webp"
+    jpg_name = f"{base_name}-{COVER_SUFFIX}.jpg"
+    avif_name = f"{base_name}-{COVER_SUFFIX}.avif"
+    webp_name = f"{base_name}-{COVER_SUFFIX}.webp"
 
-    with open(jpg_output, "wb") as f:
+    jpg_local = os.path.join(tmpdir, jpg_name)
+    with open(jpg_local, "wb") as f:
         f.write(results["jpg"])
 
     avif_bytes = results["avif"]
     webp_bytes = results["webp"]
 
     if len(avif_bytes) <= len(webp_bytes):
-        winner_path, winner_bytes, winner_label = avif_output, avif_bytes, "AVIF"
-        loser_path, loser_kb, loser_label = webp_output, len(webp_bytes) / 1024, "WebP"
+        winner_name, winner_bytes, winner_label = avif_name, avif_bytes, "AVIF"
+        loser_name, loser_kb, loser_label = webp_name, len(webp_bytes) / 1024, "WebP"
     else:
-        winner_path, winner_bytes, winner_label = webp_output, webp_bytes, "WebP"
-        loser_path, loser_kb, loser_label = avif_output, len(avif_bytes) / 1024, "AVIF"
+        winner_name, winner_bytes, winner_label = webp_name, webp_bytes, "WebP"
+        loser_name, loser_kb, loser_label = avif_name, len(avif_bytes) / 1024, "AVIF"
 
-    with open(winner_path, "wb") as f:
+    winner_local = os.path.join(tmpdir, winner_name)
+    with open(winner_local, "wb") as f:
         f.write(winner_bytes)
 
-    if os.path.exists(loser_path):
-        os.remove(loser_path)
-
-    reporter.set_progress(100)
     jpg_kb = len(results["jpg"]) / 1024
     winner_kb = len(winner_bytes) / 1024
+    elapsed = time.perf_counter() - t0
     reporter.log(
-        f"Pass 4 Complete ({w}x{h}px) -> {jpg_output} ({jpg_kb:.0f} KB) & "
-        f"{winner_path} ({winner_kb:.0f} KB; {winner_label} beat {loser_label} at {loser_kb:.0f} KB)",
+        f"Pass 4 Complete ({elapsed:.1f}s, {w}x{h}px) -> {jpg_name} ({jpg_kb:.0f} KB) & "
+        f"{winner_name} ({winner_kb:.0f} KB; {winner_label} beat {loser_label} at {loser_kb:.0f} KB)",
         level="success",
     )
+    return (jpg_local, jpg_name, winner_local, winner_name, loser_name)
 
 
 def run_pipeline(reporter):
@@ -1124,7 +1329,8 @@ def run_pipeline(reporter):
             'Upgrade Pillow with: pip3 install --break-system-packages --upgrade "pillow>=11.3"'
         )
 
-    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    work_folder = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(work_folder)
 
     skip_tokens = (ONLINE_SUFFIX, PRINT_SUFFIX, ONDEMAND_SUFFIX)
     pdf_files = [
@@ -1145,34 +1351,89 @@ def run_pipeline(reporter):
     input_file = pdf_files[0]
     base_name = os.path.splitext(input_file)[0]
 
-    online_output = f"{base_name}-{ONLINE_SUFFIX}.pdf"
-    print_output = f"{base_name}-{PRINT_SUFFIX}.pdf"
-    ondemand_output = f"{base_name}-{ONDEMAND_SUFFIX}.pdf"
+    online_name = f"{base_name}-{ONLINE_SUFFIX}.pdf"
+    print_name = f"{base_name}-{PRINT_SUFFIX}.pdf"
+    ondemand_name = f"{base_name}-{ONDEMAND_SUFFIX}.pdf"
 
     reporter.set_file(input_file)
+    t_start = time.perf_counter()
 
-    # Prefer RAM-backed /dev/shm on Linux for MozJPEG scratch files
-    shm_base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
-    tmpdir = tempfile.mkdtemp(prefix="pydfal_", dir=shm_base)
+    # Stage source PDF locally so SMB/network latency never stalls workers or saves
+    tmpdir, storage_label = create_local_workspace(input_file)
+    local_source = os.path.join(tmpdir, "source.pdf")
+    local_online = os.path.join(tmpdir, online_name)
+    local_print = os.path.join(tmpdir, print_name)
+    local_ondemand = os.path.join(tmpdir, ondemand_name)
 
-    # Use 'spawn' so worker processes are safe inside a Tkinter GUI thread on Linux/macOS/Windows
-    mp_ctx = multiprocessing.get_context("spawn")
-    executor = concurrent.futures.ProcessPoolExecutor(max_workers=MAX_WORKERS, mp_context=mp_ctx)
+    executor = None
     cancelled = False
 
     try:
-        pass1_online(input_file, online_output, executor, tmpdir, reporter)
-        pass2_print(input_file, print_output, executor, reporter)
-        pass3_ondemand(print_output, ondemand_output, reporter)
-        pass4_covers(input_file, base_name, executor, tmpdir, reporter)
+        reporter.set_step(f"Staging source PDF to {storage_label}...")
+        reporter.set_progress(1)
+        shutil.copyfile(input_file, local_source)
 
-        reporter.set_step("Finished! 3 PDFs + 2 Cover images generated.")
-        reporter.log("All processes finished successfully!", level="success")
+        with fitz.open(local_source) as probe:
+            page_count = len(probe)
+
+        # Spawn isolated workers pointing at the fast local RAM/temp copy
+        mp_ctx = multiprocessing.get_context("spawn")
+        executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=MAX_WORKERS,
+            mp_context=mp_ctx,
+            initializer=_init_worker,
+            initargs=(local_source,),
+        )
+
+        # Single parallel layout scan reused across Pass 1, Pass 2, and Preflight
+        image_usage = collect_image_usage_parallel(
+            page_count, executor, reporter, prog_start=2, prog_end=12
+        )
+
+        pass1_online(local_source, local_online, online_name, image_usage, executor, tmpdir, reporter)
+        pass2_print(local_source, local_print, print_name, image_usage, executor, reporter)
+        pass3_ondemand(local_print, local_ondemand, ondemand_name, reporter)
+        jpg_local, jpg_name, winner_local, winner_name, loser_name = pass4_covers(
+            local_source, base_name, executor, tmpdir, reporter
+        )
+
+        # Copy finished artifacts back to destination folder (copyfile avoids CIFS chmod issues)
+        reporter.check_cancelled()
+        reporter.set_step("Copying finished files back to folder...")
+        deliverables = [
+            (local_online, online_name),
+            (local_print, print_name),
+            (local_ondemand, ondemand_name),
+            (jpg_local, jpg_name),
+            (winner_local, winner_name),
+        ]
+        for idx, (src_p, dst_name) in enumerate(deliverables, start=1):
+            reporter.check_cancelled()
+            shutil.copyfile(src_p, os.path.join(work_folder, dst_name))
+            reporter.set_progress(94 + 6 * (idx / len(deliverables)))
+
+        stale_loser = os.path.join(work_folder, loser_name)
+        if os.path.exists(stale_loser):
+            try:
+                os.remove(stale_loser)
+            except OSError:
+                pass
+
+        total_elapsed = time.perf_counter() - t_start
+        reporter.set_step(f"Finished in {total_elapsed:.1f}s! 3 PDFs + 2 Cover images generated.")
+        reporter.log(f"All processes finished successfully in {total_elapsed:.1f}s!", level="success")
     except CancelledError:
         cancelled = True
         raise
     finally:
-        executor.shutdown(wait=not cancelled, cancel_futures=True)
+        if executor is not None:
+            executor.shutdown(wait=not cancelled, cancel_futures=True)
+            if cancelled and getattr(executor, "_processes", None):
+                for proc in list(executor._processes.values()):
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
