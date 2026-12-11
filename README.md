@@ -34,7 +34,7 @@ This script requires **Python 3**, **`qpdf`**, **`tkinter`** (included with Pyth
 
 **Debian / Ubuntu (one-line install):**
 ```bash
-sudo apt update && sudo apt install -y python3-pip python3-tk qpdf && pip3 install --break-system-packages pymupdf pillow jpeglib
+sudo apt update && sudo apt install -y python3-pip python3-tk qpdf && pip3 install --break-system-packages --upgrade pymupdf "pillow>=11.3" jpeglib
 ```
 
 **macOS (Homebrew):**
