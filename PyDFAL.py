@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 
 # --- SETTINGS ---
 DEBUG_MODE = False
@@ -16,6 +17,7 @@ DEBUG_MODE = False
 ONLINE_SUFFIX = "Online"        # e.g., MyFile-Online.pdf
 PRINT_SUFFIX = "Print"          # e.g., MyFile-Print.pdf
 ONDEMAND_SUFFIX = "OnDemand"    # e.g., MyFile-OnDemand.pdf
+COVER_SUFFIX = "Cover"          # e.g., MyFile-Cover.jpg & MyFile-Cover.avif (or .webp)
 
 # Pass 1: Online Web Optimization
 WEB_TARGET_DPI = 150            # Target effective DPI (120-150 ideal for web)
@@ -35,6 +37,14 @@ WARN_ON_RGB_IN_PRINT = True     # Preflight informational note if RGB images are
 # Set to (top, bottom, outside, inside), e.g. (0.125, 0.125, 0.25, 0.0), or None to preserve source boxes.
 ONDEMAND_TRIM_INSET_IN = None
 
+# Pass 4: Cover Image Export (Page 1) — tuned for matched minimal-loss visual quality
+COVER_DPI = 200                 # 200 DPI = 1700x2200 on 8.5x11 (set 300 for 2550x3300)
+COVER_USE_TRIMBOX = False       # Set True to crop cover to PDF TrimBox (removes print bleed)
+COVER_JPEG_QUALITY = 92         # MozJPEG 4:4:4
+COVER_WEBP_QUALITY = 90         # WebP (method=6)
+COVER_AVIF_QUALITY = 82         # AVIF 4:4:4 (perceptually matched to WebP q=90 / MozJPEG q=92)
+COVER_AVIF_SPEED = 4            # 0=slowest/smallest, 10=fastest; 4 is the sweet spot for single covers
+
 MIN_IMAGE_PIXELS = 64           # Skip tiny icons/sprites smaller than this on both axes
 
 # Check third-party dependencies gracefully so GUI launches can display missing-package errors
@@ -49,10 +59,17 @@ except ImportError:
 try:
     from PIL import Image
     LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
+    Image.init()
+    if "AVIF" not in Image.SAVE:
+        try:
+            import pillow_avif  # noqa: F401  # Fallback for Pillow < 11.3
+            Image.init()
+        except ImportError:
+            pass
 except ImportError:
     Image = None
     LANCZOS = None
-    MISSING_DEPS.append("pillow")
+    MISSING_DEPS.append("pillow>=11.3")
 
 try:
     import jpeglib
@@ -118,7 +135,7 @@ def collect_image_usage(doc):
     smask_map = {}       # image_xref -> smask_xref
     smask_parents = {}   # smask_xref -> set of parent image_xrefs
     max_render_in = {}   # image_xref -> (max_width_inches, max_height_inches)
-    xref_pages = {}      # image_xref -> sorted set of 1-based page numbers
+    xref_pages = {}      # image_xref -> set of 1-based page numbers
 
     for page_idx, page in enumerate(doc, start=1):
         for img in page.get_images(full=True):
@@ -178,7 +195,7 @@ def downsample_unshared_smask(doc, smask_xref, smask_parents, new_w, new_h):
         pass
 
 
-def encode_mozjpeg(pil_img, quality, tmp_path):
+def encode_mozjpeg(pil_img, quality, tmp_path, subsampling="4:2:0"):
     """Encode an RGB or L Pillow image via MozJPEG 4.0.3 (strips ICC/EXIF metadata)."""
     arr = np.ascontiguousarray(pil_img, dtype=np.uint8)
     if arr.ndim == 2:
@@ -186,7 +203,7 @@ def encode_mozjpeg(pil_img, quality, tmp_path):
 
     j = jpeglib.from_spatial(arr)
     if arr.shape[2] == 3:
-        j.samp_factor = "4:2:0"
+        j.samp_factor = subsampling
     j.write_spatial(tmp_path, qt=quality)
 
     with open(tmp_path, "rb") as f:
@@ -205,7 +222,7 @@ def encode_print_baseline_jpeg(pil_img, quality):
 
 def optimize_web_images(doc, reporter, prog_start, prog_end):
     """Pass 1: Downsample by effective DPI, convert CMYK->sRGB, strip ICC, re-encode via MozJPEG."""
-    reporter.set_step("Pass 1/3: Optimizing images for web (MozJPEG 4.0.3)...")
+    reporter.set_step("Pass 1/4: Optimizing images for web (MozJPEG 4.0.3)...")
     smask_map, smask_parents, max_render_in, _ = collect_image_usage(doc)
     smask_xrefs = set(smask_parents.keys())
 
@@ -277,7 +294,7 @@ def optimize_web_images(doc, reporter, prog_start, prog_end):
                         pil_img = pil_img.resize((new_w, new_h), LANCZOS)
                         was_downsampled = True
 
-                jpeg_bytes = encode_mozjpeg(pil_img, WEB_JPEG_QUALITY, tmp_jpg)
+                jpeg_bytes = encode_mozjpeg(pil_img, WEB_JPEG_QUALITY, tmp_jpg, subsampling="4:2:0")
 
                 orig_stream_len = len(doc.xref_stream_raw(xref))
                 orig_cs = doc.xref_get_key(xref, "ColorSpace")[1]
@@ -320,7 +337,7 @@ def optimize_print_images(doc, reporter, prog_start, prog_end):
         reporter.set_progress(prog_end)
         return
 
-    reporter.set_step(f"Pass 2/3: Checking print images for >{PRINT_DPI_THRESHOLD} PPI...")
+    reporter.set_step(f"Pass 2/4: Checking print images for >{PRINT_DPI_THRESHOLD} PPI...")
     smask_map, smask_parents, max_render_in, _ = collect_image_usage(doc)
     smask_xrefs = set(smask_parents.keys())
 
@@ -341,8 +358,7 @@ def optimize_print_images(doc, reporter, prog_start, prog_end):
             if doc.xref_get_key(xref, "BitsPerComponent")[1] == "1":
                 continue
 
-            # Never touch Indexed or non-standard color spaces
-            cs_type, cs_val = doc.xref_get_key(xref, "ColorSpace")
+            _, cs_val = doc.xref_get_key(xref, "ColorSpace")
             if "/Indexed" in cs_val or "/Separation" in cs_val or "/DeviceN" in cs_val:
                 continue
 
@@ -373,7 +389,6 @@ def optimize_print_images(doc, reporter, prog_start, prog_end):
             orig_stream_len = len(doc.xref_stream_raw(xref))
 
             if n_comp in (1, 3):
-                # Keep original /ColorSpace (including any /ICCBased profile) completely untouched
                 mode = "L" if n_comp == 1 else "RGB"
                 pil_img = Image.frombytes(mode, (orig_w, orig_h), pix.samples)
                 pix = None
@@ -394,14 +409,11 @@ def optimize_print_images(doc, reporter, prog_start, prog_end):
                 downsampled_count += 1
 
             elif n_comp == 4:
-                # Lossless FlateDecode preserves CMYK channels + ICC with zero RIP inversion risk
                 pil_img = Image.frombytes("CMYK", (orig_w, orig_h), pix.samples)
                 pix = None
                 pil_img = pil_img.resize((new_w, new_h), LANCZOS)
                 raw_bytes = pil_img.tobytes()
 
-                # Test compressed size before committing so we never bloat an already-compact CMYK JPEG
-                import zlib
                 comp_bytes = zlib.compress(raw_bytes)
                 if len(comp_bytes) >= orig_stream_len:
                     kept_cmyk_jpeg_count += 1
@@ -433,7 +445,7 @@ def optimize_print_images(doc, reporter, prog_start, prog_end):
 
 def run_print_preflight(pdf_path, reporter):
     """Read-only print preflight audit on the generated print PDF."""
-    reporter.set_step("Pass 2/3: Running print preflight checks...")
+    reporter.set_step("Pass 2/4: Running print preflight checks...")
     warnings = []
 
     doc = fitz.open(pdf_path)
@@ -441,23 +453,19 @@ def run_print_preflight(pdf_path, reporter):
         page_count = len(doc)
         file_mb = os.path.getsize(pdf_path) / (1024 * 1024)
 
-        # 1. File size cap
         if file_mb > PRINT_MAX_SIZE_MB:
             warnings.append(f"File size is {file_mb:.1f} MB (exceeds {PRINT_MAX_SIZE_MB} MB upload cap).")
 
-        # 2. Page count parity
         if page_count % 2 != 0:
             warnings.append(f"Odd page count ({page_count} pages) — print bindings require an even number of pages.")
         elif page_count % 4 != 0:
             warnings.append(f"Page count ({page_count}) is not a multiple of 4 (fine for perfect-bound, check if saddle-stitched).")
 
-        # 3. Page size consistency
         page_sizes = set()
         unembedded_fonts = set()
         for page in doc:
             page_sizes.add((round(page.rect.width, 1), round(page.rect.height, 1)))
             for f in page.get_fonts(full=True):
-                # Tuple: (xref, ext, type, basefont, name, encoding, referencer)
                 ext, ftype, basefont = f[1], f[2], f[3]
                 if ext == "n/a" and ftype != "Type3":
                     unembedded_fonts.add(basefont or f[4] or f"xref {f[0]}")
@@ -466,16 +474,13 @@ def run_print_preflight(pdf_path, reporter):
             dims_str = ", ".join(f"{w/72:.2f}x{h/72:.2f}\"" for w, h in sorted(page_sizes))
             warnings.append(f"Inconsistent page dimensions detected: {dims_str}.")
 
-        # 4. Unembedded fonts
         if unembedded_fonts:
             warnings.append(f"Unembedded font(s) found: {', '.join(sorted(unembedded_fonts))}.")
 
-        # 5. OutputIntents check
         cat_xref = doc.pdf_catalog()
         if doc.xref_get_key(cat_xref, "OutputIntents")[0] == "null":
             warnings.append("No PDF /OutputIntents color profile found (export as PDF/X-1a, PDF/X-3, or PDF/X-4 if your printer requires one).")
 
-        # 6. Spot / Pantone color spaces
         spot_names = set()
         for xref in range(1, doc.xref_length()):
             obj = doc.xref_object(xref, compressed=True)
@@ -489,7 +494,6 @@ def run_print_preflight(pdf_path, reporter):
         if spot_names:
             warnings.append(f"Spot/Pantone color space(s) detected: {', '.join(sorted(spot_names))} (digital CMYK presses may shift or reject these).")
 
-        # 7. Low-resolution images & RGB images
         _, smask_parents, max_render_in, xref_pages = collect_image_usage(doc)
         smask_xrefs = set(smask_parents.keys())
         low_res_hits = []
@@ -557,7 +561,6 @@ def linearize_pdf(pdf_path, reporter):
             text=True,
             **subprocess_extra_kwargs(),
         )
-        # qpdf exit code 0 = clean success, 3 = success with non-fatal warnings
         if res.returncode not in (0, 3) or not os.path.isfile(tmp_linear):
             raise RuntimeError(f"qpdf linearization failed (exit {res.returncode}): {res.stderr.strip()}")
         os.replace(tmp_linear, pdf_path)
@@ -601,7 +604,7 @@ def clean_match(text, is_email=False):
 
 
 def pass1_online(input_pdf, output_pdf, reporter):
-    reporter.set_step("Pass 1/3: Injecting hyperlinks...")
+    reporter.set_step("Pass 1/4: Injecting hyperlinks...")
     reporter.set_progress(2)
 
     doc = fitz.open(input_pdf)
@@ -628,7 +631,7 @@ def pass1_online(input_pdf, output_pdf, reporter):
 
         for page_idx, page in enumerate(doc, start=1):
             reporter.check_cancelled()
-            reporter.set_progress(2 + 18 * (page_idx / page_count))
+            reporter.set_progress(2 + 14 * (page_idx / page_count))
 
             full_text = ""
             char_bboxes = []
@@ -720,16 +723,16 @@ def pass1_online(input_pdf, output_pdf, reporter):
             process_matches(email_regex, is_email=True)
             process_matches(url_regex, is_email=False)
 
-        optimize_web_images(doc, reporter, prog_start=20, prog_end=40)
+        optimize_web_images(doc, reporter, prog_start=16, prog_end=35)
 
         reporter.check_cancelled()
-        reporter.set_step("Pass 1/3: Saving & linearizing web PDF...")
+        reporter.set_step("Pass 1/4: Saving & linearizing web PDF...")
         doc.save(output_pdf, garbage=4, deflate=True, clean=True)
     finally:
         doc.close()
 
     linearize_pdf(output_pdf, reporter)
-    reporter.set_progress(45)
+    reporter.set_progress(40)
 
     orig_mb = os.path.getsize(input_pdf) / (1024 * 1024)
     out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
@@ -744,12 +747,11 @@ def pass1_online(input_pdf, output_pdf, reporter):
 
 
 def pass2_print(input_pdf, output_pdf, reporter):
-    reporter.set_step("Pass 2/3: Preparing clean print-optimized PDF...")
-    reporter.set_progress(47)
+    reporter.set_step("Pass 2/4: Preparing clean print-optimized PDF...")
+    reporter.set_progress(42)
 
     doc = fitz.open(input_pdf)
     try:
-        # Strip any interactive links, annotations, or form fields for clean press output
         for page in doc:
             reporter.check_cancelled()
             for link in list(page.get_links()):
@@ -759,17 +761,17 @@ def pass2_print(input_pdf, output_pdf, reporter):
             for widget in list(page.widgets() or []):
                 page.delete_widget(widget)
 
-        optimize_print_images(doc, reporter, prog_start=50, prog_end=66)
+        optimize_print_images(doc, reporter, prog_start=45, prog_end=58)
 
         reporter.check_cancelled()
-        reporter.set_step("Pass 2/3: Saving print-optimized PDF...")
+        reporter.set_step("Pass 2/4: Saving print-optimized PDF...")
         doc.save(output_pdf, garbage=4, deflate=True)
     finally:
         doc.close()
 
-    reporter.set_progress(70)
+    reporter.set_progress(61)
     run_print_preflight(output_pdf, reporter)
-    reporter.set_progress(75)
+    reporter.set_progress(65)
 
     out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
     reporter.log(f"Pass 2 Complete -> {output_pdf} ({out_mb:.2f} MB)", level="success")
@@ -777,10 +779,9 @@ def pass2_print(input_pdf, output_pdf, reporter):
 
 def pass3_ondemand(print_pdf, output_pdf, reporter):
     """Build shrunk/shimmied print PDF from Pass 2 so /OutputIntents & optimizations carry over."""
-    reporter.set_step(f"Pass 3/3: Scaling & shimming {ONDEMAND_SUFFIX} PDF...")
-    reporter.set_progress(77)
+    reporter.set_step(f"Pass 3/4: Scaling & shimming {ONDEMAND_SUFFIX} PDF...")
+    reporter.set_progress(67)
 
-    # Open Pass 2 twice: dest_doc keeps the original catalog (/OutputIntents & metadata)
     src_doc = fitz.open(print_pdf)
     dest_doc = fitz.open(print_pdf)
     try:
@@ -789,7 +790,7 @@ def pass3_ondemand(print_pdf, output_pdf, reporter):
 
         for i in range(orig_count):
             reporter.check_cancelled()
-            reporter.set_progress(77 + 18 * ((i + 1) / max(orig_count, 1)))
+            reporter.set_progress(67 + 15 * ((i + 1) / max(orig_count, 1)))
 
             src_page = src_doc[i]
             w, h = src_page.rect.width, src_page.rect.height
@@ -809,7 +810,6 @@ def pass3_ondemand(print_pdf, output_pdf, reporter):
             new_page = dest_doc.new_page(width=w, height=h)
             new_page.show_pdf_page(fitz.Rect(x0, y0, x1, y1), src_doc, i)
 
-            # Set explicit TrimBox if configured, otherwise preserve source TrimBox/BleedBox
             if ONDEMAND_TRIM_INSET_IN:
                 top_in, bot_in, out_in, in_in = ONDEMAND_TRIM_INSET_IN
                 left_pt = (in_in if is_odd else out_in) * 72.0
@@ -821,20 +821,96 @@ def pass3_ondemand(print_pdf, output_pdf, reporter):
                 if src_page.bleedbox != src_page.mediabox:
                     new_page.set_bleedbox(src_page.bleedbox)
 
-        # Remove original unscaled pages; garbage=4 purges their orphaned references
         if orig_count > 0:
             dest_doc.delete_pages(from_page=0, to_page=orig_count - 1)
 
         reporter.check_cancelled()
-        reporter.set_step(f"Pass 3/3: Saving {ONDEMAND_SUFFIX} PDF...")
+        reporter.set_step(f"Pass 3/4: Saving {ONDEMAND_SUFFIX} PDF...")
         dest_doc.save(output_pdf, garbage=4, deflate=True)
     finally:
         src_doc.close()
         dest_doc.close()
 
-    reporter.set_progress(100)
+    reporter.set_progress(85)
     out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
     reporter.log(f"Pass 3 Complete -> {output_pdf} ({out_mb:.2f} MB)", level="success")
+
+
+def pass4_covers(input_pdf, base_name, reporter):
+    """Export Page 1 as a high-quality MozJPEG cover plus whichever of AVIF or WebP is smaller."""
+    reporter.set_step("Pass 4/4: Rendering cover page...")
+    reporter.set_progress(87)
+
+    doc = fitz.open(input_pdf)
+    try:
+        if len(doc) == 0:
+            raise RuntimeError("Source PDF has 0 pages; cannot export cover.")
+        page = doc[0]
+        clip = page.trimbox if COVER_USE_TRIMBOX else None
+        pix = page.get_pixmap(dpi=COVER_DPI, colorspace=fitz.csRGB, alpha=False, clip=clip)
+        cover_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        pix = None
+    finally:
+        doc.close()
+
+    w, h = cover_img.size
+    jpg_output = f"{base_name}-{COVER_SUFFIX}.jpg"
+    avif_output = f"{base_name}-{COVER_SUFFIX}.avif"
+    webp_output = f"{base_name}-{COVER_SUFFIX}.webp"
+
+    # 1. Minimal-loss MozJPEG 4:4:4 cover
+    reporter.check_cancelled()
+    reporter.set_step("Pass 4/4: Encoding JPEG cover (MozJPEG 4:4:4)...")
+    reporter.set_progress(90)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_jpg = os.path.join(tmpdir, "cover.jpg")
+        jpg_bytes = encode_mozjpeg(cover_img, COVER_JPEG_QUALITY, tmp_jpg, subsampling="4:4:4")
+    with open(jpg_output, "wb") as f:
+        f.write(jpg_bytes)
+
+    # 2. Encode WebP & AVIF at matched minimal-loss quality and keep whichever is smaller
+    reporter.check_cancelled()
+    reporter.set_step("Pass 4/4: Encoding WebP cover...")
+    reporter.set_progress(93)
+    webp_buf = io.BytesIO()
+    cover_img.save(webp_buf, format="WEBP", quality=COVER_WEBP_QUALITY, method=6)
+    webp_bytes = webp_buf.getvalue()
+
+    reporter.check_cancelled()
+    reporter.set_step("Pass 4/4: Encoding AVIF cover...")
+    reporter.set_progress(96)
+    avif_buf = io.BytesIO()
+    cover_img.save(
+        avif_buf,
+        format="AVIF",
+        quality=COVER_AVIF_QUALITY,
+        subsampling="4:4:4",
+        speed=COVER_AVIF_SPEED,
+    )
+    avif_bytes = avif_buf.getvalue()
+
+    if len(avif_bytes) <= len(webp_bytes):
+        winner_path, winner_bytes, winner_label = avif_output, avif_bytes, "AVIF"
+        loser_path, loser_kb, loser_label = webp_output, len(webp_bytes) / 1024, "WebP"
+    else:
+        winner_path, winner_bytes, winner_label = webp_output, webp_bytes, "WebP"
+        loser_path, loser_kb, loser_label = avif_output, len(avif_bytes) / 1024, "AVIF"
+
+    with open(winner_path, "wb") as f:
+        f.write(winner_bytes)
+
+    # Remove stale losing-format cover if one existed from an earlier run
+    if os.path.exists(loser_path):
+        os.remove(loser_path)
+
+    reporter.set_progress(100)
+    jpg_kb = len(jpg_bytes) / 1024
+    winner_kb = len(winner_bytes) / 1024
+    reporter.log(
+        f"Pass 4 Complete ({w}x{h}px) -> {jpg_output} ({jpg_kb:.0f} KB) & "
+        f"{winner_path} ({winner_kb:.0f} KB; {winner_label} beat {loser_label} at {loser_kb:.0f} KB)",
+        level="success",
+    )
 
 
 def run_pipeline(reporter):
@@ -843,7 +919,14 @@ def run_pipeline(reporter):
             f"Missing required Python package(s): {', '.join(MISSING_DEPS)}\n"
             "Install on Debian/Ubuntu with:\n"
             "sudo apt update && sudo apt install -y python3-pip python3-tk qpdf && "
-            "pip3 install --break-system-packages pymupdf pillow jpeglib"
+            'pip3 install --break-system-packages --upgrade pymupdf "pillow>=11.3" jpeglib'
+        )
+
+    missing_codecs = [fmt for fmt in ("AVIF", "WEBP") if fmt not in Image.SAVE]
+    if missing_codecs:
+        raise RuntimeError(
+            f"Your installed Pillow lacks {', '.join(missing_codecs)} write support.\n"
+            'Upgrade Pillow with: pip3 install --break-system-packages --upgrade "pillow>=11.3"'
         )
 
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -875,8 +958,9 @@ def run_pipeline(reporter):
     pass1_online(input_file, online_output, reporter)
     pass2_print(input_file, print_output, reporter)
     pass3_ondemand(print_output, ondemand_output, reporter)
+    pass4_covers(input_file, base_name, reporter)
 
-    reporter.set_step("Finished! All 3 PDFs generated.")
+    reporter.set_step("Finished! 3 PDFs + 2 Cover images generated.")
     reporter.log("All processes finished successfully!", level="success")
 
 
@@ -887,8 +971,8 @@ def launch_gui():
 
     root = tk.Tk()
     root.title("PyDFAL — PDF Processor")
-    root.geometry("640x430")
-    root.minsize(520, 340)
+    root.geometry("680x450")
+    root.minsize(540, 350)
 
     msg_queue = queue.Queue()
     cancel_event = threading.Event()
@@ -908,7 +992,7 @@ def launch_gui():
     progress = ttk.Progressbar(frame, mode="determinate", maximum=100)
     progress.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
 
-    log_box = ScrolledText(frame, height=14, wrap="word", state="disabled")
+    log_box = ScrolledText(frame, height=15, wrap="word", state="disabled")
     log_box.grid(row=3, column=0, columnspan=2, sticky="nsew")
     log_box.tag_config("info", foreground="#222222")
     log_box.tag_config("success", foreground="#1b7a2f")
@@ -979,7 +1063,6 @@ def should_use_gui():
     if "--cli" in sys.argv:
         return False
 
-    # Use GUI when launched without a terminal (e.g., double-clicked in a file browser)
     is_tty = sys.stdin.isatty() or sys.stdout.isatty()
     if is_tty:
         return False
