@@ -1,66 +1,614 @@
 #!/usr/bin/env python3
+import io
+import math
 import os
+import queue
 import re
-import fitz  # PyMuPDF
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 
 # --- SETTINGS ---
 DEBUG_MODE = False
 
-fitz.TOOLS.mupdf_display_errors(False)
+ONLINE_SUFFIX = "Online"        # e.g., MyFile-Online.pdf
+PRINT_SUFFIX = "Print"          # e.g., MyFile-Print.pdf
+ONDEMAND_SUFFIX = "OnDemand"    # e.g., MyFile-OnDemand.pdf
 
-def error_exit(message):
-    print(f"ERROR: {message}", file=sys.stderr)
-    sys.exit(1)
+# Pass 1: Online Web Optimization
+WEB_TARGET_DPI = 150            # Target effective DPI (120-150 ideal for web)
+WEB_DPI_THRESHOLD = 165         # Only downsample images exceeding this effective DPI
+WEB_JPEG_QUALITY = 78           # MozJPEG quality (75-82 balances sharpness & size)
+
+# Pass 2 & 3: Print Optimization & Preflight
+PRINT_CAP_OVERSIZED_DPI = True  # Downsample images above PRINT_DPI_THRESHOLD down to 300 PPI
+PRINT_TARGET_DPI = 300
+PRINT_DPI_THRESHOLD = 330
+PRINT_RGB_JPEG_QUALITY = 94     # Baseline 4:4:4 JPEG for oversized RGB/Gray print images
+PRINT_MIN_DPI_WARN = 200        # Preflight warning threshold for low-res images
+PRINT_MAX_SIZE_MB = 300         # Preflight warning threshold for POD upload caps (e.g., MagCloud)
+WARN_ON_RGB_IN_PRINT = True     # Preflight informational note if RGB images are present
+
+# Optional explicit TrimBox inset for Pass 3 (-OnDemand) in inches:
+# Set to (top, bottom, outside, inside), e.g. (0.125, 0.125, 0.25, 0.0), or None to preserve source boxes.
+ONDEMAND_TRIM_INSET_IN = None
+
+MIN_IMAGE_PIXELS = 64           # Skip tiny icons/sprites smaller than this on both axes
+
+# Check third-party dependencies gracefully so GUI launches can display missing-package errors
+MISSING_DEPS = []
+try:
+    import fitz  # PyMuPDF
+    fitz.TOOLS.mupdf_display_errors(False)
+except ImportError:
+    fitz = None
+    MISSING_DEPS.append("pymupdf")
+
+try:
+    from PIL import Image
+    LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
+except ImportError:
+    Image = None
+    LANCZOS = None
+    MISSING_DEPS.append("pillow")
+
+try:
+    import jpeglib
+    import numpy as np
+    jpeglib.version.set("mozjpeg403")
+except ImportError:
+    jpeglib = None
+    np = None
+    MISSING_DEPS.append("jpeglib")
+
+
+class CancelledError(Exception):
+    """Raised when the user clicks Exit while processing is in progress."""
+
+
+class Reporter:
+    """Unified progress/logging interface for both CLI and Tkinter GUI modes."""
+
+    def __init__(self, msg_queue=None, cancel_event=None):
+        self.msg_queue = msg_queue
+        self.cancel_event = cancel_event
+
+    def check_cancelled(self):
+        if self.cancel_event and self.cancel_event.is_set():
+            raise CancelledError("Cancelled by user.")
+
+    def set_file(self, filename):
+        if self.msg_queue:
+            self.msg_queue.put(("file", filename))
+        else:
+            print(f"Found source file: {filename}")
+            print("-" * 48)
+
+    def set_step(self, text):
+        if self.msg_queue:
+            self.msg_queue.put(("step", text))
+        else:
+            print(text)
+
+    def set_progress(self, value):
+        clamped = max(0.0, min(100.0, float(value)))
+        if self.msg_queue:
+            self.msg_queue.put(("progress", clamped))
+
+    def log(self, text, level="info"):
+        if self.msg_queue:
+            self.msg_queue.put(("log", text, level))
+        else:
+            stream = sys.stderr if level == "error" else sys.stdout
+            prefix = "ERROR: " if level == "error" else ("WARNING: " if level == "warn" else "")
+            print(f"{prefix}{text}", file=stream)
+
+
+def subprocess_extra_kwargs():
+    """Prevent console windows from flashing on Windows when calling external binaries."""
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def collect_image_usage(doc):
+    """Scan all pages to map SMasks, page numbers, and largest rendered size per unique image xref."""
+    smask_map = {}       # image_xref -> smask_xref
+    smask_parents = {}   # smask_xref -> set of parent image_xrefs
+    max_render_in = {}   # image_xref -> (max_width_inches, max_height_inches)
+    xref_pages = {}      # image_xref -> sorted set of 1-based page numbers
+
+    for page_idx, page in enumerate(doc, start=1):
+        for img in page.get_images(full=True):
+            xref, smask = img[0], img[1]
+            if xref <= 0:
+                continue
+            smask_map[xref] = smask
+            if smask > 0:
+                smask_parents.setdefault(smask, set()).add(xref)
+            xref_pages.setdefault(xref, set()).add(page_idx)
+
+        for info in page.get_image_info(xrefs=True):
+            xref = info.get("xref", 0)
+            if xref <= 0:
+                continue
+            xref_pages.setdefault(xref, set()).add(page_idx)
+            t = info.get("transform")
+            if t and len(t) >= 4:
+                w_pt = math.hypot(t[0], t[1])
+                h_pt = math.hypot(t[2], t[3])
+            else:
+                bbox = info.get("bbox", (0, 0, 0, 0))
+                w_pt = abs(bbox[2] - bbox[0])
+                h_pt = abs(bbox[3] - bbox[1])
+
+            if w_pt <= 0 or h_pt <= 0:
+                continue
+
+            prev_w, prev_h = max_render_in.get(xref, (0.0, 0.0))
+            max_render_in[xref] = (max(prev_w, w_pt / 72.0), max(prev_h, h_pt / 72.0))
+
+    return smask_map, smask_parents, max_render_in, xref_pages
+
+
+def downsample_unshared_smask(doc, smask_xref, smask_parents, new_w, new_h):
+    """Downsample an unshared 8-bit grayscale SMask to match its downsampled parent image."""
+    if smask_xref <= 0 or len(smask_parents.get(smask_xref, ())) != 1:
+        return
+    try:
+        m_pix = fitz.Pixmap(doc, smask_xref)
+        if m_pix.alpha:
+            m_pix = fitz.Pixmap(m_pix, 0)
+        if m_pix.colorspace != fitz.csGRAY:
+            m_pix = fitz.Pixmap(fitz.csGRAY, m_pix)
+        m_img = Image.frombytes("L", (m_pix.width, m_pix.height), m_pix.samples)
+        m_pix = None
+        if (m_img.width, m_img.height) != (new_w, new_h):
+            m_img = m_img.resize((new_w, new_h), LANCZOS)
+            doc.update_stream(smask_xref, m_img.tobytes(), compress=True)
+            doc.xref_set_key(smask_xref, "Width", str(new_w))
+            doc.xref_set_key(smask_xref, "Height", str(new_h))
+            doc.xref_set_key(smask_xref, "BitsPerComponent", "8")
+            doc.xref_set_key(smask_xref, "ColorSpace", "/DeviceGray")
+            doc.xref_set_key(smask_xref, "DecodeParms", "null")
+            doc.xref_set_key(smask_xref, "Decode", "null")
+    except Exception:
+        pass
+
+
+def encode_mozjpeg(pil_img, quality, tmp_path):
+    """Encode an RGB or L Pillow image via MozJPEG 4.0.3 (strips ICC/EXIF metadata)."""
+    arr = np.ascontiguousarray(pil_img, dtype=np.uint8)
+    if arr.ndim == 2:
+        arr = arr[:, :, np.newaxis]
+
+    j = jpeglib.from_spatial(arr)
+    if arr.shape[2] == 3:
+        j.samp_factor = "4:2:0"
+    j.write_spatial(tmp_path, qt=quality)
+
+    with open(tmp_path, "rb") as f:
+        return f.read()
+
+
+def encode_print_baseline_jpeg(pil_img, quality):
+    """Encode an RGB or L Pillow image as baseline 4:4:4 JPEG for maximum print RIP compatibility."""
+    buf = io.BytesIO()
+    kwargs = {"format": "JPEG", "quality": quality, "optimize": True, "progressive": False}
+    if pil_img.mode == "RGB":
+        kwargs["subsampling"] = 0  # 4:4:4 (no chroma subsampling)
+    pil_img.save(buf, **kwargs)
+    return buf.getvalue()
+
+
+def optimize_web_images(doc, reporter, prog_start, prog_end):
+    """Pass 1: Downsample by effective DPI, convert CMYK->sRGB, strip ICC, re-encode via MozJPEG."""
+    reporter.set_step("Pass 1/3: Optimizing images for web (MozJPEG 4.0.3)...")
+    smask_map, smask_parents, max_render_in, _ = collect_image_usage(doc)
+    smask_xrefs = set(smask_parents.keys())
+
+    items = [(x, dims) for x, dims in max_render_in.items() if x not in smask_xrefs]
+    total = max(len(items), 1)
+    optimized_count = 0
+    downsampled_count = 0
+    skipped_count = 0
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_jpg = os.path.join(tmpdir, "out.jpg")
+
+        for idx, (xref, (max_w_in, max_h_in)) in enumerate(items, start=1):
+            reporter.check_cancelled()
+            reporter.set_progress(prog_start + (prog_end - prog_start) * (idx / total))
+
+            try:
+                if doc.xref_get_key(xref, "ImageMask")[1].lower() == "true":
+                    skipped_count += 1
+                    continue
+                if doc.xref_get_key(xref, "Mask")[0] != "null":
+                    skipped_count += 1
+                    continue
+                if doc.xref_get_key(xref, "BitsPerComponent")[1] == "1":
+                    skipped_count += 1
+                    continue
+
+                smask_xref = smask_map.get(xref, 0)
+                pix = fitz.Pixmap(doc, xref)
+                orig_w, orig_h = pix.width, pix.height
+
+                if orig_w < MIN_IMAGE_PIXELS and orig_h < MIN_IMAGE_PIXELS:
+                    skipped_count += 1
+                    continue
+
+                if (
+                    smask_xref > 0
+                    and pix.colorspace
+                    and pix.colorspace.n == 4
+                    and doc.xref_get_key(smask_xref, "Matte")[0] != "null"
+                ):
+                    skipped_count += 1
+                    continue
+
+                if pix.alpha:
+                    pix = fitz.Pixmap(pix, 0)
+
+                if pix.colorspace and pix.colorspace.n == 1:
+                    target_mode, pdf_cs = "L", "/DeviceGray"
+                    if pix.colorspace != fitz.csGRAY:
+                        pix = fitz.Pixmap(fitz.csGRAY, pix)
+                else:
+                    target_mode, pdf_cs = "RGB", "/DeviceRGB"
+                    if pix.colorspace != fitz.csRGB:
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+
+                pil_img = Image.frombytes(target_mode, (orig_w, orig_h), pix.samples)
+                pix = None
+
+                eff_dpi = min(orig_w / max_w_in, orig_h / max_h_in)
+                new_w, new_h = orig_w, orig_h
+                was_downsampled = False
+
+                if eff_dpi > WEB_DPI_THRESHOLD:
+                    scale = WEB_TARGET_DPI / eff_dpi
+                    new_w = max(1, round(orig_w * scale))
+                    new_h = max(1, round(orig_h * scale))
+                    if new_w < orig_w or new_h < orig_h:
+                        pil_img = pil_img.resize((new_w, new_h), LANCZOS)
+                        was_downsampled = True
+
+                jpeg_bytes = encode_mozjpeg(pil_img, WEB_JPEG_QUALITY, tmp_jpg)
+
+                orig_stream_len = len(doc.xref_stream_raw(xref))
+                orig_cs = doc.xref_get_key(xref, "ColorSpace")[1]
+                needs_cs_cleanup = orig_cs not in ("/DeviceRGB", "/DeviceGray")
+
+                if not needs_cs_cleanup and len(jpeg_bytes) >= orig_stream_len:
+                    skipped_count += 1
+                    continue
+
+                doc.update_stream(xref, jpeg_bytes, compress=False)
+                doc.xref_set_key(xref, "Width", str(new_w))
+                doc.xref_set_key(xref, "Height", str(new_h))
+                doc.xref_set_key(xref, "BitsPerComponent", "8")
+                doc.xref_set_key(xref, "ColorSpace", pdf_cs)
+                doc.xref_set_key(xref, "Filter", "/DCTDecode")
+                doc.xref_set_key(xref, "DecodeParms", "null")
+                doc.xref_set_key(xref, "Decode", "null")
+                doc.xref_set_key(xref, "Intent", "null")
+
+                if was_downsampled:
+                    downsample_unshared_smask(doc, smask_xref, smask_parents, new_w, new_h)
+
+                optimized_count += 1
+                if was_downsampled:
+                    downsampled_count += 1
+
+            except Exception as exc:
+                reporter.log(f"Skipped web image xref {xref}: {exc}", level="warn")
+                skipped_count += 1
+
+    reporter.log(
+        f"Web images: {optimized_count} re-encoded ({downsampled_count} downsampled to {WEB_TARGET_DPI} PPI), "
+        f"{skipped_count} kept as-is."
+    )
+
+
+def optimize_print_images(doc, reporter, prog_start, prog_end):
+    """Pass 2: Print-safe 300 PPI cap. Preserves original color space & embedded ICC profiles."""
+    if not PRINT_CAP_OVERSIZED_DPI:
+        reporter.set_progress(prog_end)
+        return
+
+    reporter.set_step(f"Pass 2/3: Checking print images for >{PRINT_DPI_THRESHOLD} PPI...")
+    smask_map, smask_parents, max_render_in, _ = collect_image_usage(doc)
+    smask_xrefs = set(smask_parents.keys())
+
+    items = [(x, dims) for x, dims in max_render_in.items() if x not in smask_xrefs]
+    total = max(len(items), 1)
+    downsampled_count = 0
+    kept_cmyk_jpeg_count = 0
+
+    for idx, (xref, (max_w_in, max_h_in)) in enumerate(items, start=1):
+        reporter.check_cancelled()
+        reporter.set_progress(prog_start + (prog_end - prog_start) * (idx / total))
+
+        try:
+            if doc.xref_get_key(xref, "ImageMask")[1].lower() == "true":
+                continue
+            if doc.xref_get_key(xref, "Mask")[0] != "null":
+                continue
+            if doc.xref_get_key(xref, "BitsPerComponent")[1] == "1":
+                continue
+
+            # Never touch Indexed or non-standard color spaces
+            cs_type, cs_val = doc.xref_get_key(xref, "ColorSpace")
+            if "/Indexed" in cs_val or "/Separation" in cs_val or "/DeviceN" in cs_val:
+                continue
+
+            smask_xref = smask_map.get(xref, 0)
+            if smask_xref > 0 and doc.xref_get_key(smask_xref, "Matte")[0] != "null":
+                continue
+
+            pix = fitz.Pixmap(doc, xref)
+            orig_w, orig_h = pix.width, pix.height
+
+            if orig_w < MIN_IMAGE_PIXELS and orig_h < MIN_IMAGE_PIXELS:
+                continue
+
+            eff_dpi = min(orig_w / max_w_in, orig_h / max_h_in)
+            if eff_dpi <= PRINT_DPI_THRESHOLD:
+                continue
+
+            scale = PRINT_TARGET_DPI / eff_dpi
+            new_w = max(1, round(orig_w * scale))
+            new_h = max(1, round(orig_h * scale))
+            if new_w >= orig_w and new_h >= orig_h:
+                continue
+
+            if pix.alpha:
+                pix = fitz.Pixmap(pix, 0)
+
+            n_comp = pix.colorspace.n if pix.colorspace else 0
+            orig_stream_len = len(doc.xref_stream_raw(xref))
+
+            if n_comp in (1, 3):
+                # Keep original /ColorSpace (including any /ICCBased profile) completely untouched
+                mode = "L" if n_comp == 1 else "RGB"
+                pil_img = Image.frombytes(mode, (orig_w, orig_h), pix.samples)
+                pix = None
+                pil_img = pil_img.resize((new_w, new_h), LANCZOS)
+                new_bytes = encode_print_baseline_jpeg(pil_img, PRINT_RGB_JPEG_QUALITY)
+
+                if len(new_bytes) >= orig_stream_len:
+                    continue
+
+                doc.update_stream(xref, new_bytes, compress=False)
+                doc.xref_set_key(xref, "Width", str(new_w))
+                doc.xref_set_key(xref, "Height", str(new_h))
+                doc.xref_set_key(xref, "BitsPerComponent", "8")
+                doc.xref_set_key(xref, "Filter", "/DCTDecode")
+                doc.xref_set_key(xref, "DecodeParms", "null")
+                doc.xref_set_key(xref, "Decode", "null")
+                downsample_unshared_smask(doc, smask_xref, smask_parents, new_w, new_h)
+                downsampled_count += 1
+
+            elif n_comp == 4:
+                # Lossless FlateDecode preserves CMYK channels + ICC with zero RIP inversion risk
+                pil_img = Image.frombytes("CMYK", (orig_w, orig_h), pix.samples)
+                pix = None
+                pil_img = pil_img.resize((new_w, new_h), LANCZOS)
+                raw_bytes = pil_img.tobytes()
+
+                # Test compressed size before committing so we never bloat an already-compact CMYK JPEG
+                import zlib
+                comp_bytes = zlib.compress(raw_bytes)
+                if len(comp_bytes) >= orig_stream_len:
+                    kept_cmyk_jpeg_count += 1
+                    continue
+
+                doc.update_stream(xref, raw_bytes, compress=True)
+                doc.xref_set_key(xref, "Width", str(new_w))
+                doc.xref_set_key(xref, "Height", str(new_h))
+                doc.xref_set_key(xref, "BitsPerComponent", "8")
+                doc.xref_set_key(xref, "DecodeParms", "null")
+                doc.xref_set_key(xref, "Decode", "null")
+                downsample_unshared_smask(doc, smask_xref, smask_parents, new_w, new_h)
+                downsampled_count += 1
+
+        except Exception as exc:
+            reporter.log(f"Skipped print image xref {xref}: {exc}", level="warn")
+
+    if downsampled_count:
+        reporter.log(f"Print images: {downsampled_count} oversized image(s) capped to {PRINT_TARGET_DPI} PPI.")
+    else:
+        reporter.log(f"Print images: All images within {PRINT_TARGET_DPI} PPI print target (or kept lossless).")
+    if kept_cmyk_jpeg_count:
+        reporter.log(
+            f"Note: {kept_cmyk_jpeg_count} high-PPI CMYK JPEG(s) were left untouched to avoid RIP color-inversion "
+            f"or file bloat. Cap 'Maximum Image Resolution: 300 dpi' in Scribus export to shrink those at source.",
+            level="warn",
+        )
+
+
+def run_print_preflight(pdf_path, reporter):
+    """Read-only print preflight audit on the generated print PDF."""
+    reporter.set_step("Pass 2/3: Running print preflight checks...")
+    warnings = []
+
+    doc = fitz.open(pdf_path)
+    try:
+        page_count = len(doc)
+        file_mb = os.path.getsize(pdf_path) / (1024 * 1024)
+
+        # 1. File size cap
+        if file_mb > PRINT_MAX_SIZE_MB:
+            warnings.append(f"File size is {file_mb:.1f} MB (exceeds {PRINT_MAX_SIZE_MB} MB upload cap).")
+
+        # 2. Page count parity
+        if page_count % 2 != 0:
+            warnings.append(f"Odd page count ({page_count} pages) — print bindings require an even number of pages.")
+        elif page_count % 4 != 0:
+            warnings.append(f"Page count ({page_count}) is not a multiple of 4 (fine for perfect-bound, check if saddle-stitched).")
+
+        # 3. Page size consistency
+        page_sizes = set()
+        unembedded_fonts = set()
+        for page in doc:
+            page_sizes.add((round(page.rect.width, 1), round(page.rect.height, 1)))
+            for f in page.get_fonts(full=True):
+                # Tuple: (xref, ext, type, basefont, name, encoding, referencer)
+                ext, ftype, basefont = f[1], f[2], f[3]
+                if ext == "n/a" and ftype != "Type3":
+                    unembedded_fonts.add(basefont or f[4] or f"xref {f[0]}")
+
+        if len(page_sizes) > 1:
+            dims_str = ", ".join(f"{w/72:.2f}x{h/72:.2f}\"" for w, h in sorted(page_sizes))
+            warnings.append(f"Inconsistent page dimensions detected: {dims_str}.")
+
+        # 4. Unembedded fonts
+        if unembedded_fonts:
+            warnings.append(f"Unembedded font(s) found: {', '.join(sorted(unembedded_fonts))}.")
+
+        # 5. OutputIntents check
+        cat_xref = doc.pdf_catalog()
+        if doc.xref_get_key(cat_xref, "OutputIntents")[0] == "null":
+            warnings.append("No PDF /OutputIntents color profile found (export as PDF/X-1a, PDF/X-3, or PDF/X-4 if your printer requires one).")
+
+        # 6. Spot / Pantone color spaces
+        spot_names = set()
+        for xref in range(1, doc.xref_length()):
+            obj = doc.xref_object(xref, compressed=True)
+            if "/Separation" in obj:
+                for m in re.finditer(r"/Separation\s*/([^\s/\[\]<>()]+)", obj):
+                    name = m.group(1)
+                    if name not in ("All", "None"):
+                        spot_names.add(name)
+            elif "/DeviceN" in obj:
+                spot_names.add("DeviceN")
+        if spot_names:
+            warnings.append(f"Spot/Pantone color space(s) detected: {', '.join(sorted(spot_names))} (digital CMYK presses may shift or reject these).")
+
+        # 7. Low-resolution images & RGB images
+        _, smask_parents, max_render_in, xref_pages = collect_image_usage(doc)
+        smask_xrefs = set(smask_parents.keys())
+        low_res_hits = []
+        rgb_count = 0
+
+        for xref, (max_w_in, max_h_in) in max_render_in.items():
+            if xref in smask_xrefs:
+                continue
+            try:
+                if doc.xref_get_key(xref, "ImageMask")[1].lower() == "true":
+                    continue
+                if doc.xref_get_key(xref, "BitsPerComponent")[1] == "1":
+                    continue
+                pix = fitz.Pixmap(doc, xref)
+                w, h = pix.width, pix.height
+                n_comp = pix.colorspace.n if pix.colorspace else 0
+                pix = None
+
+                if w < MIN_IMAGE_PIXELS and h < MIN_IMAGE_PIXELS:
+                    continue
+
+                if n_comp == 3:
+                    rgb_count += 1
+
+                eff_dpi = min(w / max_w_in, h / max_h_in)
+                if eff_dpi < PRINT_MIN_DPI_WARN:
+                    pages_str = ",".join(str(p) for p in sorted(xref_pages.get(xref, ())))
+                    low_res_hits.append(f"p.{pages_str} ({int(round(eff_dpi))} PPI)")
+            except Exception:
+                pass
+
+        if low_res_hits:
+            sample = ", ".join(low_res_hits[:8])
+            extra = f" (+{len(low_res_hits) - 8} more)" if len(low_res_hits) > 8 else ""
+            warnings.append(f"Low-resolution image(s) below {PRINT_MIN_DPI_WARN} PPI: {sample}{extra}.")
+
+        if WARN_ON_RGB_IN_PRINT and rgb_count > 0:
+            warnings.append(f"{rgb_count} RGB image(s) detected in print PDF (OK for digital presses that accept RGB, verify if CMYK-only is required).")
+
+    finally:
+        doc.close()
+
+    if warnings:
+        reporter.log("Print Preflight Warnings:", level="warn")
+        for w in warnings:
+            reporter.log(f"  - {w}", level="warn")
+    else:
+        reporter.log("Print Preflight Passed: No issues detected.", level="success")
+
+
+def linearize_pdf(pdf_path, reporter):
+    """Apply Fast Web View linearization via qpdf."""
+    qpdf = shutil.which("qpdf")
+    if not qpdf:
+        raise RuntimeError(
+            "'qpdf' is required for Fast Web View linearization. "
+            "Install it with: sudo apt install qpdf"
+        )
+
+    tmp_linear = f"{pdf_path}.linear.tmp"
+    try:
+        res = subprocess.run(
+            [qpdf, "--linearize", pdf_path, tmp_linear],
+            capture_output=True,
+            text=True,
+            **subprocess_extra_kwargs(),
+        )
+        # qpdf exit code 0 = clean success, 3 = success with non-fatal warnings
+        if res.returncode not in (0, 3) or not os.path.isfile(tmp_linear):
+            raise RuntimeError(f"qpdf linearization failed (exit {res.returncode}): {res.stderr.strip()}")
+        os.replace(tmp_linear, pdf_path)
+        reporter.log("Linearized web PDF for Fast Web View (qpdf).")
+    finally:
+        if os.path.exists(tmp_linear):
+            os.remove(tmp_linear)
+
 
 def clean_match(text, is_email=False):
-    # Strip standard punctuation from the very end of the matched block
     text = text.rstrip(".,;:!) \n\r")
     if not text:
         return ""
 
-    parts = text.split('\n')
+    parts = text.split("\n")
     valid_text = parts[0]
 
-    # URL Continuation Heuristic
     for part in parts[1:]:
         part_clean = part.strip()
         if not part_clean:
             break
 
         if is_email:
-            # Emails only break at the @ or .
-            if valid_text.endswith('@') or valid_text.endswith('.'):
-                valid_text += '\n' + part
-            elif part.startswith('@') or part.startswith('.'):
-                valid_text += '\n' + part
+            if valid_text.endswith("@") or valid_text.endswith("."):
+                valid_text += "\n" + part
+            elif part.startswith("@") or part.startswith("."):
+                valid_text += "\n" + part
             else:
                 break
         else:
-            # URLs can break on hyphens, slashes, or if the next line has URL-like characters
-            if valid_text.endswith('\xad') or valid_text.endswith('\u00ad') or valid_text.endswith('-'):
-                valid_text += '\n' + part
-            elif part.startswith('/'):
-                valid_text += '\n' + part
-            elif re.search(r'[0-9/=_?&+\-]', part_clean):
-                # If the next line contains numbers or URL symbols, it's part of the link
-                valid_text += '\n' + part
+            if valid_text.endswith("\xad") or valid_text.endswith("\u00ad") or valid_text.endswith("-"):
+                valid_text += "\n" + part
+            elif part.startswith("/"):
+                valid_text += "\n" + part
+            elif re.search(r"[0-9/=_?&+\-]", part_clean):
+                valid_text += "\n" + part
             else:
-                # If it's just a normal word (like "After"), it's a new sentence. Stop here.
                 break
 
-    # Final cleanup of trailing punctuation just in case
-    valid_text = valid_text.rstrip(".,;:!) \n\r")
-    return valid_text
+    return valid_text.rstrip(".,;:!) \n\r")
 
-def inject_links(input_pdf, output_pdf):
-    print("Starting Pass 1: Injecting hyperlinks...")
+
+def pass1_online(input_pdf, output_pdf, reporter):
+    reporter.set_step("Pass 1/3: Injecting hyperlinks...")
+    reporter.set_progress(2)
+
+    doc = fitz.open(input_pdf)
     try:
-        doc = fitz.open(input_pdf)
         links_added = 0
+        page_count = max(len(doc), 1)
 
-        # --- Strict Regex Definitions ---
-        # Only allow newlines if they are explicitly surrounded by URL punctuation
         PUNC_CLASS = r"[/.\-=_?&@+\xad\u00ad]"
         SAFE_NL = rf"(?:(?<={PUNC_CLASS})\n|\n(?={PUNC_CLASS}))"
         URL_CHARS = r"[a-zA-Z0-9./?=_%:\-@+&\xad\u00ad]"
@@ -69,17 +617,22 @@ def inject_links(input_pdf, output_pdf):
         EMAIL_PUNC = r"[.\-_\xad\u00ad@]"
         EMAIL_SAFE_NL = rf"(?:(?<={EMAIL_PUNC})\n|\n(?={EMAIL_PUNC}))"
 
-        email_regex = re.compile(rf"(?<![a-zA-Z0-9._%+\-])(?:{EMAIL_CHARS}|{EMAIL_SAFE_NL})+@(?:{EMAIL_CHARS}|{EMAIL_SAFE_NL})+\.[a-zA-Z\xad\u00ad]{{2,}}", re.IGNORECASE)
+        email_regex = re.compile(
+            rf"(?<![a-zA-Z0-9._%+\-])(?:{EMAIL_CHARS}|{EMAIL_SAFE_NL})+@(?:{EMAIL_CHARS}|{EMAIL_SAFE_NL})+\.[a-zA-Z\xad\u00ad]{{2,}}",
+            re.IGNORECASE,
+        )
 
         p1 = rf"(?:https?://\n?|www\.\n?)(?:{URL_CHARS}|{SAFE_NL})+"
         p2 = rf"\b[a-zA-Z0-9.\-\xad\u00ad]+\.(?:com|org|net|edu|gov|io|co|us|uk|ca)(?:/(?:{URL_CHARS}|{SAFE_NL})*)?"
         url_regex = re.compile(f"({p1}|{p2})", re.IGNORECASE)
 
-        for page in doc:
+        for page_idx, page in enumerate(doc, start=1):
+            reporter.check_cancelled()
+            reporter.set_progress(2 + 18 * (page_idx / page_count))
+
             full_text = ""
             char_bboxes = []
 
-            # Step 1: Extract every single character AND calculate missing spaces
             data = page.get_text("rawdict")
             for block in data.get("blocks", []):
                 if block.get("type") != 0:
@@ -87,8 +640,7 @@ def inject_links(input_pdf, output_pdf):
                 for line in block.get("lines", []):
                     prev_rect = None
                     for span in line.get("spans", []):
-                        font_size = span.get("size", 10)
-                        space_thresh = font_size * 0.20 # 20% of font size is a standard gap
+                        space_thresh = span.get("size", 10) * 0.20
 
                         for char in span.get("chars", []):
                             c = char["c"]
@@ -100,7 +652,6 @@ def inject_links(input_pdf, output_pdf):
                                 prev_rect = r
                                 continue
 
-                            # If there's a mathematical gap between letters, inject a space
                             if prev_rect and (r.x0 - prev_rect.x1) > space_thresh:
                                 full_text += " "
                                 char_bboxes.append(None)
@@ -116,7 +667,6 @@ def inject_links(input_pdf, output_pdf):
 
             used_indices = set()
 
-            # Step 2: Process the mapped string
             def process_matches(pattern, is_email):
                 nonlocal links_added
                 for match in pattern.finditer(full_text):
@@ -125,26 +675,21 @@ def inject_links(input_pdf, output_pdf):
                     if any(i in used_indices for i in range(start, end)):
                         continue
 
-                    raw_match_text = match.group(0)
-                    valid_text = clean_match(raw_match_text, is_email)
-
+                    valid_text = clean_match(match.group(0), is_email)
                     if not valid_text:
                         continue
 
                     actual_len = len(valid_text)
                     used_indices.update(range(start, start + actual_len))
 
-                    link_rects = []
-                    for i in range(start, start + actual_len):
-                        if i < len(char_bboxes):
-                            rect = char_bboxes[i]
-                            if rect:
-                                link_rects.append(rect)
-
+                    link_rects = [
+                        char_bboxes[i]
+                        for i in range(start, start + actual_len)
+                        if i < len(char_bboxes) and char_bboxes[i]
+                    ]
                     if not link_rects:
                         continue
 
-                    # Merge character boxes into tight line boxes
                     link_rects.sort(key=lambda r: (round(r.y0, 1), r.x0))
                     merged_rects = []
                     current_rect = fitz.Rect(link_rects[0])
@@ -157,16 +702,14 @@ def inject_links(input_pdf, output_pdf):
                             current_rect = fitz.Rect(r)
                     merged_rects.append(current_rect)
 
-                    # Fix soft-hyphens by turning them into real hyphens
-                    clean_uri = valid_text.replace('\n', '').replace('\xad', '-').replace('\u00ad', '-')
-                    clean_uri = clean_uri.replace('--', '-') # Prevent double hyphens
+                    clean_uri = valid_text.replace("\n", "").replace("\xad", "-").replace("\u00ad", "-")
+                    clean_uri = clean_uri.replace("--", "-")
 
                     if is_email:
                         final_uri = f"mailto:{clean_uri}"
                     else:
                         final_uri = clean_uri if clean_uri.startswith("http") else "https://" + clean_uri
 
-                    # Draw the links
                     for mr in merged_rects:
                         page.insert_link({"kind": fitz.LINK_URI, "from": mr, "uri": final_uri})
                         if DEBUG_MODE:
@@ -177,26 +720,79 @@ def inject_links(input_pdf, output_pdf):
             process_matches(email_regex, is_email=True)
             process_matches(url_regex, is_email=False)
 
-        doc.save(output_pdf)
+        optimize_web_images(doc, reporter, prog_start=20, prog_end=40)
+
+        reporter.check_cancelled()
+        reporter.set_step("Pass 1/3: Saving & linearizing web PDF...")
+        doc.save(output_pdf, garbage=4, deflate=True, clean=True)
+    finally:
         doc.close()
-        print(f"Pass 1 Complete! Successfully created {links_added} clickable hyperlink items.")
-        if DEBUG_MODE:
-            print(">>> DEBUG MODE ON: Look for the red boxes in the Online PDF <<<")
 
-    except Exception as e:
-        error_exit(f"Failed during link injection:\n{e}")
+    linearize_pdf(output_pdf, reporter)
+    reporter.set_progress(45)
 
-def shrink_and_shimmy(input_pdf, output_pdf):
-    print("Starting Pass 2: Formatting OnDemand layout...")
+    orig_mb = os.path.getsize(input_pdf) / (1024 * 1024)
+    out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
+    saved_pct = (1.0 - (out_mb / orig_mb)) * 100 if orig_mb > 0 else 0.0
+
+    reporter.log(
+        f"Pass 1 Complete -> {output_pdf} ({links_added} links | {orig_mb:.2f} MB -> {out_mb:.2f} MB, {saved_pct:.1f}% smaller)",
+        level="success",
+    )
+    if DEBUG_MODE:
+        reporter.log(f"DEBUG MODE ON: Red link boxes drawn in {output_pdf}", level="warn")
+
+
+def pass2_print(input_pdf, output_pdf, reporter):
+    reporter.set_step("Pass 2/3: Preparing clean print-optimized PDF...")
+    reporter.set_progress(47)
+
+    doc = fitz.open(input_pdf)
     try:
-        src_doc = fitz.open(input_pdf)
-        dest_doc = fitz.open()
+        # Strip any interactive links, annotations, or form fields for clean press output
+        for page in doc:
+            reporter.check_cancelled()
+            for link in list(page.get_links()):
+                page.delete_link(link)
+            for annot in list(page.annots() or []):
+                page.delete_annot(annot)
+            for widget in list(page.widgets() or []):
+                page.delete_widget(widget)
+
+        optimize_print_images(doc, reporter, prog_start=50, prog_end=66)
+
+        reporter.check_cancelled()
+        reporter.set_step("Pass 2/3: Saving print-optimized PDF...")
+        doc.save(output_pdf, garbage=4, deflate=True)
+    finally:
+        doc.close()
+
+    reporter.set_progress(70)
+    run_print_preflight(output_pdf, reporter)
+    reporter.set_progress(75)
+
+    out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
+    reporter.log(f"Pass 2 Complete -> {output_pdf} ({out_mb:.2f} MB)", level="success")
+
+
+def pass3_ondemand(print_pdf, output_pdf, reporter):
+    """Build shrunk/shimmied print PDF from Pass 2 so /OutputIntents & optimizations carry over."""
+    reporter.set_step(f"Pass 3/3: Scaling & shimming {ONDEMAND_SUFFIX} PDF...")
+    reporter.set_progress(77)
+
+    # Open Pass 2 twice: dest_doc keeps the original catalog (/OutputIntents & metadata)
+    src_doc = fitz.open(print_pdf)
+    dest_doc = fitz.open(print_pdf)
+    try:
+        orig_count = len(src_doc)
         scale_factor = 0.98
 
-        for i in range(len(src_doc)):
+        for i in range(orig_count):
+            reporter.check_cancelled()
+            reporter.set_progress(77 + 18 * ((i + 1) / max(orig_count, 1)))
+
             src_page = src_doc[i]
-            w = src_page.rect.width
-            h = src_page.rect.height
+            w, h = src_page.rect.width, src_page.rect.height
 
             scaled_w = w * scale_factor
             scaled_h = h * scale_factor
@@ -204,53 +800,210 @@ def shrink_and_shimmy(input_pdf, output_pdf):
             y0 = (h - scaled_h) / 2
             y1 = y0 + scaled_h
 
-            if (i + 1) % 2 != 0:
-                x0 = 0
-                x1 = scaled_w
+            is_odd = (i + 1) % 2 != 0
+            if is_odd:
+                x0, x1 = 0, scaled_w
             else:
-                x0 = w - scaled_w
-                x1 = w
+                x0, x1 = w - scaled_w, w
 
-            target_rect = fitz.Rect(x0, y0, x1, y1)
             new_page = dest_doc.new_page(width=w, height=h)
-            new_page.show_pdf_page(target_rect, src_doc, i)
+            new_page.show_pdf_page(fitz.Rect(x0, y0, x1, y1), src_doc, i)
 
-        dest_doc.save(output_pdf)
+            # Set explicit TrimBox if configured, otherwise preserve source TrimBox/BleedBox
+            if ONDEMAND_TRIM_INSET_IN:
+                top_in, bot_in, out_in, in_in = ONDEMAND_TRIM_INSET_IN
+                left_pt = (in_in if is_odd else out_in) * 72.0
+                right_pt = w - ((out_in if is_odd else in_in) * 72.0)
+                new_page.set_trimbox(fitz.Rect(left_pt, top_in * 72.0, right_pt, h - bot_in * 72.0))
+            else:
+                if src_page.trimbox != src_page.mediabox:
+                    new_page.set_trimbox(src_page.trimbox)
+                if src_page.bleedbox != src_page.mediabox:
+                    new_page.set_bleedbox(src_page.bleedbox)
+
+        # Remove original unscaled pages; garbage=4 purges their orphaned references
+        if orig_count > 0:
+            dest_doc.delete_pages(from_page=0, to_page=orig_count - 1)
+
+        reporter.check_cancelled()
+        reporter.set_step(f"Pass 3/3: Saving {ONDEMAND_SUFFIX} PDF...")
+        dest_doc.save(output_pdf, garbage=4, deflate=True)
+    finally:
         src_doc.close()
         dest_doc.close()
-        print(f"Pass 2 Complete! Saved to: {output_pdf}")
 
-    except Exception as e:
-        error_exit(f"Failed during shrink and shimmy:\n{e}")
+    reporter.set_progress(100)
+    out_mb = os.path.getsize(output_pdf) / (1024 * 1024)
+    reporter.log(f"Pass 3 Complete -> {output_pdf} ({out_mb:.2f} MB)", level="success")
 
-def main():
-    # Always work in the script's own folder so double-click launches (where the
-    # working directory is often the home folder) find the PDF placed next to the script.
+
+def run_pipeline(reporter):
+    if MISSING_DEPS:
+        raise RuntimeError(
+            f"Missing required Python package(s): {', '.join(MISSING_DEPS)}\n"
+            "Install on Debian/Ubuntu with:\n"
+            "sudo apt update && sudo apt install -y python3-pip python3-tk qpdf && "
+            "pip3 install --break-system-packages pymupdf pillow jpeglib"
+        )
+
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
-    pdf_files = [f for f in os.listdir('.') if f.endswith('.pdf') and 'Online' not in f and 'OnDemand' not in f]
+    skip_tokens = (ONLINE_SUFFIX, PRINT_SUFFIX, ONDEMAND_SUFFIX)
+    pdf_files = [
+        f for f in os.listdir(".")
+        if f.endswith(".pdf") and not any(tok in f for tok in skip_tokens)
+    ]
 
     if not pdf_files:
-        error_exit("No source PDF found in this folder. Make sure your original PDF is here.")
+        raise RuntimeError("No source PDF found in this folder. Place your single source PDF next to PyDFAL.py.")
 
     if len(pdf_files) > 1:
-        error_exit("Multiple source PDFs found. Please only keep the original PDF in this folder to avoid mix-ups.")
+        raise RuntimeError(
+            "Multiple source PDFs found in this folder:\n  - "
+            + "\n  - ".join(sorted(pdf_files))
+            + "\nKeep only one source PDF here to avoid mix-ups."
+        )
 
     input_file = pdf_files[0]
     base_name = os.path.splitext(input_file)[0]
 
-    online_output = f"{base_name}-Online.pdf"
-    ondemand_output = f"{base_name}-OnDemand.pdf"
+    online_output = f"{base_name}-{ONLINE_SUFFIX}.pdf"
+    print_output = f"{base_name}-{PRINT_SUFFIX}.pdf"
+    ondemand_output = f"{base_name}-{ONDEMAND_SUFFIX}.pdf"
 
-    print(f"Found source file: {input_file}")
-    print("-" * 40)
+    reporter.set_file(input_file)
+    pass1_online(input_file, online_output, reporter)
+    pass2_print(input_file, print_output, reporter)
+    pass3_ondemand(print_output, ondemand_output, reporter)
 
-    inject_links(input_file, online_output)
-    print("-" * 40)
-    shrink_and_shimmy(input_file, ondemand_output)
+    reporter.set_step("Finished! All 3 PDFs generated.")
+    reporter.log("All processes finished successfully!", level="success")
 
-    print("-" * 40)
-    print("All processes finished successfully!")
+
+def launch_gui():
+    import tkinter as tk
+    from tkinter import ttk
+    from tkinter.scrolledtext import ScrolledText
+
+    root = tk.Tk()
+    root.title("PyDFAL — PDF Processor")
+    root.geometry("640x430")
+    root.minsize(520, 340)
+
+    msg_queue = queue.Queue()
+    cancel_event = threading.Event()
+    closed = {"value": False}
+
+    frame = ttk.Frame(root, padding=14)
+    frame.pack(fill="both", expand=True)
+
+    file_var = tk.StringVar(value="Scanning folder for source PDF...")
+    step_var = tk.StringVar(value="Starting...")
+
+    ttk.Label(frame, text="File:", font=("TkDefaultFont", 10, "bold")).grid(row=0, column=0, sticky="w")
+    ttk.Label(frame, textvariable=file_var, font=("TkDefaultFont", 10)).grid(row=0, column=1, sticky="w", padx=(8, 0))
+
+    ttk.Label(frame, textvariable=step_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 4))
+
+    progress = ttk.Progressbar(frame, mode="determinate", maximum=100)
+    progress.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+
+    log_box = ScrolledText(frame, height=14, wrap="word", state="disabled")
+    log_box.grid(row=3, column=0, columnspan=2, sticky="nsew")
+    log_box.tag_config("info", foreground="#222222")
+    log_box.tag_config("success", foreground="#1b7a2f")
+    log_box.tag_config("warn", foreground="#b35c00")
+    log_box.tag_config("error", foreground="#c62828")
+
+    def on_exit():
+        closed["value"] = True
+        cancel_event.set()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    btn_row = ttk.Frame(frame)
+    btn_row.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+    ttk.Button(btn_row, text="Exit", command=on_exit, width=12).pack()
+
+    frame.columnconfigure(1, weight=1)
+    frame.rowconfigure(3, weight=1)
+    root.protocol("WM_DELETE_WINDOW", on_exit)
+
+    def append_log(text, level="info"):
+        log_box.configure(state="normal")
+        log_box.insert("end", text + "\n", level)
+        log_box.see("end")
+        log_box.configure(state="disabled")
+
+    def worker():
+        reporter = Reporter(msg_queue=msg_queue, cancel_event=cancel_event)
+        try:
+            run_pipeline(reporter)
+        except CancelledError:
+            pass
+        except Exception as exc:
+            msg_queue.put(("step", "Error — processing stopped."))
+            msg_queue.put(("log", f"ERROR: {exc}", "error"))
+
+    def poll_queue():
+        if closed["value"]:
+            return
+        try:
+            while True:
+                item = msg_queue.get_nowait()
+                kind = item[0]
+                if kind == "file":
+                    file_var.set(item[1])
+                elif kind == "step":
+                    step_var.set(item[1])
+                elif kind == "progress":
+                    progress["value"] = item[1]
+                elif kind == "log":
+                    append_log(item[1], item[2])
+        except queue.Empty:
+            pass
+
+        if not closed["value"]:
+            root.after(50, poll_queue)
+
+    threading.Thread(target=worker, daemon=True).start()
+    root.after(50, poll_queue)
+    root.mainloop()
+
+
+def should_use_gui():
+    if "--gui" in sys.argv:
+        return True
+    if "--cli" in sys.argv:
+        return False
+
+    # Use GUI when launched without a terminal (e.g., double-clicked in a file browser)
+    is_tty = sys.stdin.isatty() or sys.stdout.isatty()
+    if is_tty:
+        return False
+
+    if sys.platform.startswith("linux"):
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
+def main():
+    if should_use_gui():
+        try:
+            launch_gui()
+            return
+        except Exception as exc:
+            print(f"GUI unavailable ({exc}); falling back to CLI mode.", file=sys.stderr)
+
+    reporter = Reporter()
+    try:
+        run_pipeline(reporter)
+    except Exception as exc:
+        reporter.log(str(exc), level="error")
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
