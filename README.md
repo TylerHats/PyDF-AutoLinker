@@ -31,6 +31,7 @@ Install PyMuPDF via terminal:
 1. Place `PyDFAL.py` into a dedicated folder.
 2. Export your final, flat PDF and place it in the same folder.
     * **Important:** Ensure there is only *one* source PDF in this folder at a time so the script knows which file to process.
+    * Only files ending in lowercase `.pdf` count, and any file with `Online` or `OnDemand` in its name is skipped (so earlier outputs are ignored, but a source named e.g. `OnlineGuide.pdf` would be too). If no source PDF or more than one is found, the script stops with an error.
 3. Run the script.
 
 **To run via Terminal:**
