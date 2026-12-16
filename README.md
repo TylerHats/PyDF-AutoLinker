@@ -92,3 +92,8 @@ Common options can be adjusted directly in the `# --- SETTINGS ---` block at the
 - **Browser "Helpfulness":** Modern web browsers (like Chrome and Edge) automatically detect text that looks like a URL and temporarily turn it into a clickable link. **Do not use Chrome to test if this script worked.** Chrome's fake links will mask the real ones. To verify the physical PDF link annotations were generated correctly, use a dedicated PDF reader like **Okular**, **Adobe Acrobat**, or **Foxit**, and turn off "Automatic Link Detection" in the settings.
 - **Regex Boundaries:** The script uses strict rules to prevent accidentally turning normal sentences into URLs, relying heavily on standard URL punctuation (`/`, `.`, `-`, `_`, `?`, `=`, `&`). Highly unusual URLs or completely unformatted text blocks with no spacing may require manual review.
 - **Oversized CMYK JPEGs in Print:** If your source PDF contains CMYK JPEGs above 330 PPI that cannot be stored smaller as lossless `FlateDecode`, Pass 2 leaves them untouched to avoid RIP color-inversion issues and logs a note. For the smallest print files, cap **Maximum Image Resolution** to `300 dpi` directly in your layout software's PDF export settings.
+
+---
+
+### How this project is built:
+_I'm not a classically trained developer. I'm more of a project architect and manager. I work with several AI agents to build out code bases, fix bugs and maintain my projects. I take great care in their design, testing and hardening, though my lack of a traditional software background may show from time to time, so I appreciate all feedback! Everything I post in issues, PRs, emails or chat messages is written directly by me, never an agent._
