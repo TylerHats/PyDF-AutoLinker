@@ -30,22 +30,22 @@ This script runs in three automated passes:
 
 ## ⚙️ Prerequisites
 
-This script requires **Python 3**, **`qpdf`**, **`tkinter`** (included with Python on Windows/macOS; installed via `python3-tk` on Debian/Ubuntu), and the Python libraries **`pymupdf`**, **`pillow`**, and **`jpeglib`**.
+This script requires **Python 3**, **`qpdf`**, **`tkinter`** (included with Python on Windows/macOS; installed via `python3-tk` on Debian/Ubuntu), and the Python libraries **`pymupdf`**, **`pillow`**, **`jpeglib`**, and **`numpy`**.
 
 **Debian / Ubuntu (one-line install):**
 ```bash
-sudo apt update && sudo apt install -y python3-pip python3-tk qpdf && pip3 install --break-system-packages --upgrade pymupdf "pillow>=11.3" jpeglib
+sudo apt update && sudo apt install -y python3-pip python3-tk qpdf && pip3 install --break-system-packages --upgrade pymupdf "pillow>=11.3" jpeglib numpy
 ```
 
 **macOS (Homebrew):**
 ```bash
-brew install qpdf && pip3 install pymupdf pillow jpeglib
+brew install qpdf && pip3 install pymupdf pillow jpeglib numpy
 ```
 
 **Windows:**
 ```powershell
 winget install QPDF.QPDF
-pip install pymupdf pillow jpeglib
+pip install pymupdf pillow jpeglib numpy
 ```
 
 ## 🚀 Usage
@@ -92,6 +92,21 @@ Common options can be adjusted directly in the `# --- SETTINGS ---` block at the
 - **Browser "Helpfulness":** Modern web browsers (like Chrome and Edge) automatically detect text that looks like a URL and temporarily turn it into a clickable link. **Do not use Chrome to test if this script worked.** Chrome's fake links will mask the real ones. To verify the physical PDF link annotations were generated correctly, use a dedicated PDF reader like **Okular**, **Adobe Acrobat**, or **Foxit**, and turn off "Automatic Link Detection" in the settings.
 - **Regex Boundaries:** The script uses strict rules to prevent accidentally turning normal sentences into URLs, relying heavily on standard URL punctuation (`/`, `.`, `-`, `_`, `?`, `=`, `&`). Highly unusual URLs or completely unformatted text blocks with no spacing may require manual review.
 - **Oversized CMYK JPEGs in Print:** If your source PDF contains CMYK JPEGs above 330 PPI that cannot be stored smaller as lossless `FlateDecode`, Pass 2 leaves them untouched to avoid RIP color-inversion issues and logs a note. For the smallest print files, cap **Maximum Image Resolution** to `300 dpi` directly in your layout software's PDF export settings.
+
+---
+
+## License
+
+Copyright (C) 2026 Tyler Hatfield.
+
+Released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE).
+
+### Third-Party Dependencies
+- **PyMuPDF (`pymupdf`):** Dual-licensed under GNU AGPL v3.0 or Artifex Commercial License.
+- **Pillow (`pillow`):** MIT-CMU License.
+- **jpeglib (MozJPEG):** Mozilla Public License 2.0 (`MPL-2.0`).
+- **NumPy (`numpy`):** BSD 3-Clause License (plus bundled components under 0BSD/MIT/CC0-1.0).
+- **`qpdf` (external CLI):** Apache License 2.0.
 
 ---
 
